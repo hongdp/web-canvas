@@ -150,8 +150,9 @@ def _is_marked_content(token: str) -> bool:
 
 def strip_diff_markup(html: str) -> str:
     """stripDiffMarkup: the accepted reading — insertions kept, deletions dropped."""
-    if not html or ("diff-addition" not in html and "diff-deletion" not in html):
+    if not html or "data-diff-id" not in html:
         return html or ""
-    out = re.sub(r'<del\b[^>]*class="[^"]*diff-deletion[^"]*"[^>]*>[\s\S]*?</del>', "", html, flags=re.I)
-    out = re.sub(r'<ins\b[^>]*class="[^"]*diff-addition[^"]*"[^>]*>([\s\S]*?)</ins>', r"\1", out, flags=re.I)
+    # Review markup carries data-diff-id (stripDiffMarkup); a pasted one with only the class is text.
+    out = re.sub(r'<del\b[^>]*\bdata-diff-id\b[^>]*>[\s\S]*?</del>', "", html, flags=re.I)
+    out = re.sub(r'<ins\b[^>]*\bdata-diff-id\b[^>]*>([\s\S]*?)</ins>', r"\1", out, flags=re.I)
     return out

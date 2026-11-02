@@ -147,6 +147,18 @@
   padding: 0.65rem; /* Larger hit target */
 }
 
+/* A phone-width input keeps room to type: the review switch shows its icon only,
+   and the field gives up its minimum so the row (switch, image, paste, Stop,
+   Send) fits 360px while a turn streams. */
+.layout-portrait .chat-input-field {
+  min-width: 0;
+}
+
+.layout-portrait .review-edits-label,
+.layout-landscape .review-edits-label {
+  display: none;
+}
+
 .layout-portrait .canvas-header {
   padding: 0 0.75rem;
 }

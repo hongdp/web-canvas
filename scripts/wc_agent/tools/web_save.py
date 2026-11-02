@@ -20,7 +20,7 @@ from wc_text.text import is_blank_content, strip_blank_paragraphs
 
 from ..registry import Tool
 from ..types import ToolContext, result
-from .document_writes import _claim_new_chapter, commit_doc, doc_state, edited_meanwhile, resolve_target, touch, user_edited
+from .document_writes import _claim_new_chapter, commit_doc, doc_state, edited_meanwhile, resolve_target, review_phrase, touch, user_edited
 from .paragraph_moves import _insert_edit, _number, _text
 from .plan import PLAN_DONE_PARAMETER, plan_done_arg, with_plan_done
 
@@ -340,7 +340,7 @@ async def _write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     touch(ctx, dest_ref, kind, 1, 0)
     pictures = f", {got} image(s)" if got else ""
     return result(True, f"Saved {span} of {page['url']} ({len(chosen)} paragraph(s), {text_chars} characters{pictures}, exactly as the page has it) to {where}. "
-                  f"It is a reviewable diff; do not write the text again.{image_note}",
+                  f"{review_phrase(ctx, 'It is a reviewable diff', 'It was applied directly')}; do not write the text again.{image_note}",
                   f"💾 saved {host} {span} → {'new ' if kind == 'created' else ''}{cite_chapter(dest_ref)}{pictures}")
 
 

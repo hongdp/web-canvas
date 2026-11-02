@@ -155,3 +155,78 @@ describe('the editor emptying a chapter by hand', () => {
     expect(stored().content).toBe('<p></p>')
   })
 })
+
+describe('a chapter heading the assistant inserted', () => {
+  const BODY = '<p>The rain fell all night.</p>'
+  const HEADED = '<h1>Chapter Two: Rain</h1>' + BODY
+
+  function openWithInsertedHeading(opts?: { wired?: boolean }) {
+    const e = makeEditor(diffHtml(BODY, HEADED), opts)
+    useAppStore.setState({
+      documents: [{ id: 'doc-1', title: 'Chapter Two', content: e.getHTML(), contentLoaded: true, createdAt: '', updatedAt: '' }] as never,
+      activeDocumentId: 'doc-1'
+    })
+    return e
+  }
+
+  it('keeps the old title when the pending heading arrives, and as the user types', () => {
+    // The store starts from the chapter WITHOUT the heading, as before the run wrote it.
+    useAppStore.setState({
+      documents: [{ id: 'doc-1', title: 'Chapter Two', content: BODY, contentLoaded: true, createdAt: '', updatedAt: '' }] as never,
+      activeDocumentId: 'doc-1'
+    })
+    const e = makeEditor(diffHtml(BODY, HEADED))
+    commitEditorHtml('doc-1', e.getHTML())
+    expect(stored().content).toContain('data-diff-id')
+    expect(stored().title).toBe('Chapter Two')
+    act(() => { e.commands.insertContentAt(e.state.doc.content.size, '<p>More.</p>') })
+    expect(stored().title).toBe('Chapter Two')
+  })
+
+  it('takes the heading even when another chapter has that title (duplicates are allowed)', () => {
+    const e = openWithInsertedHeading()
+    useAppStore.setState({
+      documents: [...useAppStore.getState().documents,
+        { id: 'doc-2', title: 'Chapter Two: Rain', content: '<p>x</p>', contentLoaded: true, createdAt: '', updatedAt: '' }] as never
+    })
+    const h = renderDiffHandlers(e)
+    act(() => h.current.handleAcceptAllDiffs())
+    expect(stored().title).toBe('Chapter Two: Rain')
+  })
+
+  it('takes the heading as the title on Accept All', () => {
+    const e = openWithInsertedHeading()
+    const h = renderDiffHandlers(e)
+    act(() => h.current.handleAcceptAllDiffs())
+    expect(stored().title).toBe('Chapter Two: Rain')
+    expect(bannerShown()).toBe(false)
+  })
+
+  it('keeps the old title on Reject All', () => {
+    const e = openWithInsertedHeading()
+    const h = renderDiffHandlers(e)
+    act(() => h.current.handleRejectAllDiffs())
+    expect(stored().title).toBe('Chapter Two')
+  })
+
+  it('takes the heading with no editor open even when another chapter has that title', () => {
+    openWithInsertedHeading().destroy()
+    editor = null
+    useAppStore.setState({
+      documents: [...useAppStore.getState().documents,
+        { id: 'doc-2', title: 'Chapter Two: Rain', content: '<p>x</p>', contentLoaded: true, createdAt: '', updatedAt: '' }] as never
+    })
+    const h = renderDiffHandlers(null)
+    act(() => h.current.handleAcceptAllDiffs())
+    expect(stored().title).toBe('Chapter Two: Rain')
+    expect(bannerShown()).toBe(false)
+  })
+
+  it('takes the heading as the title when no editor is open', () => {
+    openWithInsertedHeading().destroy()
+    editor = null
+    const h = renderDiffHandlers(null)
+    act(() => h.current.handleAcceptAllDiffs())
+    expect(stored().title).toBe('Chapter Two: Rain')
+  })
+})

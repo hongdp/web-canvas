@@ -46,8 +46,11 @@ __pycache__/
 # Local self-signed dev TLS cert (regenerate via certs/san.cnf)
 certs/dev-key.pem
 
-# Local agent worktrees and session state
-.claude/
+# Local agent worktrees and session state, at the root and in any subdirectory;
+# the shared agent definitions (.claude/agents/) are tracked
+/.claude/*
+!/.claude/agents/
+*/**/.claude/
 
 # Release archives (npm run release)
 release/

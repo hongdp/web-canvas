@@ -25,7 +25,8 @@ const linkOf = (run: ServerRunSummary, position?: number): AgentTurnRecord['run'
   id: run.id,
   status: run.status,
   ...(position !== undefined ? { position } : {}),
-  ...(run.pause ? { pause: run.pause } : {})
+  ...(run.pause ? { pause: run.pause } : {}),
+  ...(run.reviewEdits !== undefined ? { reviewEdits: run.reviewEdits } : {})
 })
 
 /** The bubble's record for a run that has not finished: the server's, with the run link. */

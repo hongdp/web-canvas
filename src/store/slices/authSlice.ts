@@ -163,6 +163,7 @@ export const createAuthSlice: StateCreator<AppState, [], [], AuthSlice> = (set) 
     localStorage.removeItem('web_canvas_theme')
     localStorage.removeItem('web_canvas_sidebar_open')
     localStorage.removeItem('web_canvas_debug_mode')
+    localStorage.removeItem('web_canvas_review_edits_default')
     localStorage.removeItem('web_canvas_active_provider')
 
     // Clear cookies that might have been set

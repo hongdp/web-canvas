@@ -70,6 +70,21 @@ class RunState:
     web_saved: Set[str] = field(default_factory=set)
     #: Addresses the user wrote in this turn's message or a steer: web_read keeps those pages as attachments.
     user_urls: List[str] = field(default_factory=list)
+    #: The writer's "review changes" switch (the chat input's toggle): off, a write commits its text as is,
+    #: with no diff markup to accept, and a leading <h1> it changes renames the chapter (document_writes.commit_doc).
+    review_edits: bool = True
+    #: Chapters a write without review renamed (its leading <h1> changed): the old title's key → the chapter's
+    #: id, so a later call in the run that names the old title still finds it (document_writes.resolve_target).
+    renamed_from: Dict[str, str] = field(default_factory=dict)
+    #: Lines for the result of the tool call in flight (a chapter renamed by its heading); the registry appends
+    #: them to that call's result and clears them.
+    notes: List[str] = field(default_factory=list)
+    #: The tool call in flight kept a write as a diff although review is off (applies_directly); its result
+    #: then speaks of review (review_phrase). Cleared by the registry around each call.
+    kept_for_review: bool = False
+    #: Chapters whose leading <h1> this run changed into a pending (reviewed) change: a rename may rewrite
+    #: that pending heading — it is the run's own (document_writes._heading_is_runs_own). Kept in the snapshot.
+    heading_changed: Set[str] = field(default_factory=set)
 
 
 _URL_IN_TEXT = re.compile(r"https?://[^\s<>\"'，。！？、）)\]]+", re.I)

@@ -1,10 +1,10 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { History, Cloud, CloudOff, CloudUpload, Wand2, RefreshCw, Save, Download, BookOpen, Sparkles } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import type { CanvasDocument } from '../store/useAppStore'
 import { useTranslation } from '../i18n'
 import { exportDocument } from '../utils/export'
-import { contentWithRenamedHeading } from '../utils/titleSync'
+import { headerRenameCommit, headingUnderReview } from '../utils/titleSync'
 import { polishOffered } from '../utils/runDefaults'
 
 interface CanvasHeaderProps {
@@ -50,6 +50,13 @@ export function CanvasHeader({
   } = useAppStore()
 
   const [isExportDropdownOpen, setIsExportDropdownOpen] = useState(false)
+  // The title IS the leading <h1> (utils/titleSync); while that heading has a change
+  // under review the chapter cannot be renamed — the review decides the heading first.
+  const headingPending = headingUnderReview(activeDoc.content)
+  const [renameRefusedShown, setRenameRefusedShown] = useState(false)
+  // The title when the input took focus: leaving it without a rename must not rewrite a
+  // chapter's mismatched <h1> (nothing is migrated, utils/titleSync).
+  const titleAtFocus = useRef<string | null>(null)
 
   // Export document handler
   const handleExport = (format: 'html' | 'markdown' | 'txt', exportAll: boolean) => {
@@ -67,15 +74,23 @@ export function CanvasHeader({
             triggerUnsaved()
             updateActiveDocument({ title: e.target.value })
           }}
+          readOnly={headingPending}
+          aria-describedby={headingPending ? 'title-heading-pending' : undefined}
+          onClick={() => setRenameRefusedShown(headingPending)}
+          onKeyDownCapture={() => setRenameRefusedShown(headingPending)}
+          onFocus={() => { titleAtFocus.current = activeDoc.title }}
           onBlur={() => {
+            setRenameRefusedShown(false)
+            const commit = headerRenameCommit(activeDoc.content, titleAtFocus.current, activeDoc.title)
+            const before = titleAtFocus.current
+            titleAtFocus.current = null
             // Rename → heading linkage, the other half of title-follows-h1
             // (utils/titleSync): committing a rename rewrites a leading <h1>
             // so the two never disagree. On commit, not per keystroke — a
             // content update re-parses the whole document in the editor.
-            const renamed = contentWithRenamedHeading(activeDoc.content, activeDoc.title)
-            if (renamed !== null) {
-              updateActiveDocument({ content: renamed })
-            }
+            if (commit === null) return
+            if (commit.keepVersion) useAppStore.getState().createVersionSnapshot(`Auto-save before renaming "${before}"`)
+            updateActiveDocument({ content: commit.content })
           }}
           onKeyDown={e => {
             if (e.key === 'Enter') e.currentTarget.blur()
@@ -89,6 +104,11 @@ export function CanvasHeader({
             opacity: isStreaming ? 0.6 : 1
           }}
         />
+        {headingPending && (
+          <span id="title-heading-pending" className={renameRefusedShown ? 'title-rename-refused' : 'visually-hidden'} role="status">
+            {t.app.renameHeadingPending}
+          </span>
+        )}
       </div>
 
       <div className="canvas-actions">

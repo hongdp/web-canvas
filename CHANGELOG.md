@@ -1,5 +1,61 @@
 # Changelog
 
+## 1.4.0 — 2026-11-02
+
+Pictures in a pasted web fragment are now brought into the chapter instead of
+staying as remote links. A switch beside the chat input lets the assistant's
+changes be applied directly instead of reviewed as a diff, and a chapter's
+title now follows its first heading. Download `web_canvas-1.4.0.tar.gz` from
+the GitHub release (it needs Python only), or on Windows run
+`WebCanvas-Setup-1.4.0.exe`; see the README.
+
+### Pasted pictures
+
+- Pasting part of a web page imports its pictures: the server fetches each
+  one, shrinks it and puts it into the chapter in place of the remote
+  address, outside the undo history. Lazy-loading placeholders are dropped or
+  replaced by the real address. A picture that cannot be fetched keeps its
+  address, and the paste itself is never held up.
+- The server fetches only public addresses. It refuses private, loopback and
+  link-local addresses and its own networks, checks every redirect, and
+  connects to the address it checked. `PASTE_IMAGE_LAN_HOSTS` names LAN hosts
+  (optionally limited to a path) that pastes may fetch from; every account on
+  the server can then reach them (see `docs/deployment.md`).
+- Imports are limited per account and share a decode memory budget, so one
+  large paste cannot starve others. A busy server answers with a retry that
+  the editor follows.
+- `WEB_PROXY` is used for pasted pictures only when it is a `socks5://` or
+  `socks5h://` proxy; any other proxy is refused for pastes, with a warning at
+  startup.
+
+### Pictures from the web
+
+- Fetched pictures are decoded only as JPEG, PNG, GIF or WebP, by the file's
+  own header, never by the type the server claims. Their pixel count and
+  decode memory are checked before decoding, and wide or tall JPEGs are
+  scaled down while they are decoded. `web_images` and `view_images` use the
+  same rules.
+- The assistant's browser also refuses the server's own networks.
+
+### Review or apply directly
+
+- A switch beside the chat input chooses whether the assistant's changes
+  arrive as a diff to review (the default) or are applied directly. Settings
+  holds the default. In direct mode a version is saved before the first
+  change to each chapter, and a chapter that still has changes waiting for
+  review keeps the new ones as a diff too. Polishing follows the switch.
+- The switch cannot change while a turn is running; a paused turn takes the
+  switch's value when it is resumed or answered.
+
+### Chapter titles
+
+- A chapter's title is its first heading. Accepting a change to that heading
+  renames the chapter; rejecting it or undoing the Accept brings the old
+  title back. Renaming a chapter rewrites its first heading, and is refused
+  while that heading has a change waiting for review. Two chapters may have
+  the same title. A chapter with no heading keeps the title it has, and
+  existing titles stay as they are until their heading changes.
+
 ## 1.3.0 — 2026-10-26
 
 The assistant can now explore the web for material and keep it in the book:

@@ -288,8 +288,11 @@ export function diffHtml(oldHtml: string, newHtml: string): string {
  * dropped, which is exactly the "accepted" reading the user is looking at.
  */
 export function stripDiffMarkup(html: string): string {
-  if (!html || (!html.includes('diff-addition') && !html.includes('diff-deletion'))) return html || ''
+  // Review markup is an <ins>/<del> carrying data-diff-id (what diffHtml writes,
+  // what the review banner and utils/titleSync count); a pasted one with only
+  // the class is text, so every reading agrees on what is pending.
+  if (!html || !html.includes('data-diff-id')) return html || ''
   return html
-    .replace(/<del\b[^>]*class="[^"]*diff-deletion[^"]*"[^>]*>[\s\S]*?<\/del>/gi, '')
-    .replace(/<ins\b[^>]*class="[^"]*diff-addition[^"]*"[^>]*>([\s\S]*?)<\/ins>/gi, '$1')
+    .replace(/<del\b[^>]*\bdata-diff-id\b[^>]*>[\s\S]*?<\/del>/gi, '')
+    .replace(/<ins\b[^>]*\bdata-diff-id\b[^>]*>([\s\S]*?)<\/ins>/gi, '$1')
 }

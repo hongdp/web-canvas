@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react'
 import { 
-  Send, Trash2, AlertCircle, X, SquarePen, ChevronDown, ChevronUp, Image, Square, Clipboard
+  Send, Trash2, AlertCircle, X, SquarePen, ChevronDown, ChevronUp, Image, Square, Clipboard, GitCompare, Zap
 } from 'lucide-react'
 import { StreamingStatus } from './StreamingStatus'
 import { ASSISTANT_PLACEHOLDER } from '../hooks/chat/streamHandlers'
@@ -11,7 +11,7 @@ import { useImageUpload } from '../hooks/useImageUpload'
 import { useChatLLM } from '../hooks/useChatLLM'
 import { useTranslation } from '../i18n'
 import { AgentTimeline, AgentTurnSummary } from './AgentTurnSummary'
-import { chatRows } from './chatRows'
+import { chatRows, runInFlight, runningReviewMode } from './chatRows'
 import { RunControls } from './RunControls'
 
 interface ChatPanelProps {
@@ -39,10 +39,28 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     isStreaming,
     streamingReasoning,
     selectedText,
-    activeEditor
+    activeEditor,
+    reviewEdits,
+    setReviewEdits,
+    reviewEditsDeferred,
+    applyDeferredReviewEdits
   } = useAppStore()
 
   const [isChatExpanded, setIsChatExpanded] = useState(false)
+  const switchHeld = runInFlight(messages, isStreaming)
+  // Held, the switch shows how the running turn writes (its own mode), not the tab's next one.
+  const shownReview = switchHeld ? (runningReviewMode(messages) ?? reviewEdits) : reviewEdits
+  // A default changed in Settings while the switch was held lands once it is free.
+  useEffect(() => {
+    if (!switchHeld && reviewEditsDeferred !== null) applyDeferredReviewEdits()
+  }, [switchHeld, reviewEditsDeferred, applyDeferredReviewEdits])
+  // A tap on the held switch says why, visibly (a title tooltip never reaches touch or keyboard users).
+  const [busyNoteShown, setBusyNoteShown] = useState(false)
+  useEffect(() => {
+    if (!busyNoteShown) return
+    const timer = setTimeout(() => setBusyNoteShown(false), 4000)
+    return () => clearTimeout(timer)
+  }, [busyNoteShown])
   const activeConfig = providerConfigs[activeProvider]
   // A message typed while a chat turn streams steers it (useChatLLM
   // steerRunningTurn), so the input stays open while streaming.
@@ -296,6 +314,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
 
       <form onSubmit={handleSendMessage} className="chat-input-container">
+        {/* Above the image strip, which is joined to the input below it. The live
+            region stays mounted so screen readers announce the text when it appears. */}
+        <div className={busyNoteShown && switchHeld ? 'review-edits-busy-note' : 'visually-hidden'} role="status">
+          {busyNoteShown && switchHeld ? t.app.reviewEditsBusy : ''}
+        </div>
         {uploadedImages.length > 0 && (
           <div className="chat-upload-previews" style={{ 
             display: 'flex', 
@@ -358,7 +381,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               {isChatExpanded ? <ChevronDown size={18} /> : <ChevronUp size={18} />}
             </button>
           )}
-          <div style={{ position: 'relative', flex: 1, display: 'flex' }}>
+          <div className="chat-input-field" style={{ position: 'relative', flex: 1, display: 'flex' }}>
             <div
               ref={chatInputRef}
               contentEditable
@@ -444,6 +467,26 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               </span>
             )}
           </div>
+          {/* Review the run's writes as a diff, or apply them directly (sent as
+              the run's reviewEdits; Settings holds the default). */}
+          {/* A run keeps the mode it started with (RunState.review_edits), so the
+              switch is held while one runs (a paused one takes the switch's value
+              when resumed or answered; a queued one keeps its request's). Held, it stays focusable
+              (aria-disabled) and says why through aria-describedby. */}
+          <button
+            type="button"
+            className={`btn-icon review-edits-toggle ${shownReview ? '' : 'direct'}`}
+            title={switchHeld ? t.app.reviewEditsBusy : shownReview ? t.app.reviewEditsOn : t.app.reviewEditsOff}
+            aria-label={`${t.app.reviewEditsName} (${shownReview ? t.app.reviewEditsLabelOn : t.app.reviewEditsLabelOff})`}
+            aria-pressed={shownReview}
+            aria-disabled={switchHeld}
+            aria-describedby={switchHeld ? 'review-edits-busy' : undefined}
+            onClick={() => { if (switchHeld) setBusyNoteShown(true); else setReviewEdits(!reviewEdits) }}
+          >
+            {shownReview ? <GitCompare size={16} aria-hidden="true" /> : <Zap size={16} aria-hidden="true" />}
+            <span className="review-edits-label" aria-hidden="true">{shownReview ? t.app.reviewEditsLabelOn : t.app.reviewEditsLabelOff}</span>
+          </button>
+          {switchHeld && <span id="review-edits-busy" className="visually-hidden">{t.app.reviewEditsBusy}</span>}
           <button
             type="button"
             className="btn-icon"

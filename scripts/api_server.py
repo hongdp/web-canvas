@@ -516,6 +516,22 @@ async def get_document(request: Request, book_id: str, doc_id: str):
     }
 
 
+@app.get("/api/books/{book_id}/documents/{doc_id}/revision")
+async def get_document_revision(request: Request, book_id: str, doc_id: str):
+    """A chapter's revision alone (no content): the editor checks it before saving a pasted image's
+    swap while a run may be writing (services/pastedImages.ts waitForRunWrites)."""
+    username = get_authenticated_username(request)
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT revision FROM documents WHERE username = ? AND book_id = ? AND id = ?",
+                           (username, sanitize_id(book_id, "bookId"), sanitize_id(doc_id, "docId"))).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return {"revision": row["revision"]}
+
+
 # ── Book change events (backend_authority.md §2.2) ────────────────────────────
 @app.get("/api/books/{book_id}/events")
 async def book_events(request: Request, book_id: str):

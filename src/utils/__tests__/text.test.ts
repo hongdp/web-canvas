@@ -558,7 +558,7 @@ describe('stripStrayDocumentMarkup', () => {
 
 // ── edits applied on top of a document that already carries pending diffs ───
 describe('applyEditBlocksLocally', () => {
-  const PENDING = '<p>first <ins class="diff-addition">added earlier</ins></p>'
+  const PENDING = '<p>first <ins class="diff-addition" data-diff-id="t1">added earlier</ins></p>'
 
   it('marks only the block the edit changes and leaves pending diffs byte-identical', () => {
     const head = PENDING + '<p>middle stays</p>'
@@ -576,7 +576,7 @@ describe('applyEditBlocksLocally', () => {
   // after a selection that ended mid-paragraph, and a second fix in the same
   // paragraph (user-reported: "1 suggested change could not be located").
   it('applies an edit to unmarked text in a block that already carries a pending diff', () => {
-    const PENDING_INS = '<ins class="diff-addition">beta</ins>'
+    const PENDING_INS = '<ins class="diff-addition" data-diff-id="t2">beta</ins>'
     const doc = `<p>alpha ${PENDING_INS} gamma delta epsilon</p>`
     const r = applyEditBlocksLocally(doc, [{ search: 'gamma delta', replace: 'GAMMA DELTA' }])
     expect(r.failed).toHaveLength(0)
@@ -615,8 +615,8 @@ describe('applyEditBlocksLocally', () => {
   })
 
   it('refuses a change that overlaps pending markup', () => {
-    const doc = '<p>alpha <ins class="diff-addition">beta</ins> gamma</p>'
-    const r = applyEditBlocksLocally(doc, [{ search: 'alpha <ins class="diff-addition">beta</ins> gamma', replace: 'alpha BETA gamma' }])
+    const doc = '<p>alpha <ins class="diff-addition" data-diff-id="t3">beta</ins> gamma</p>'
+    const r = applyEditBlocksLocally(doc, [{ search: 'alpha <ins class="diff-addition" data-diff-id="t4">beta</ins> gamma', replace: 'alpha BETA gamma' }])
     expect(r.failed).toHaveLength(1)
     expect(r.html).toBe(doc)
   })
@@ -624,17 +624,17 @@ describe('applyEditBlocksLocally', () => {
   it('corrects text inside a pending insertion in place — the proposal changes, no diff nests', () => {
     // Reported 2026-10-06: a selection rewrite came out with a stray English
     // word, and every edit removing it was refused (and reported "not found").
-    const doc = '<p>keep <del class="diff-deletion">old words</del><ins class="diff-addition">brand new entrained words here</ins> end</p>'
+    const doc = '<p>keep <del class="diff-deletion" data-diff-id="t5">old words</del><ins class="diff-addition" data-diff-id="t6">brand new entrained words here</ins> end</p>'
     const r = applyEditBlocksLocally(doc, [{ search: 'new entrained words', replace: 'new words' }])
     expect(r.failed).toHaveLength(0)
-    expect(r.html).toBe('<p>keep <del class="diff-deletion">old words</del><ins class="diff-addition">brand new words here</ins> end</p>')
+    expect(r.html).toBe('<p>keep <del class="diff-deletion" data-diff-id="t5">old words</del><ins class="diff-addition" data-diff-id="t6">brand new words here</ins> end</p>')
     // Still one diff (confirmed text → corrected proposal); the reject side is
     // checked against a real editor in selectionWithEdits.test.ts.
     expect(stripDiffMarkup(r.html)).toBe('<p>keep brand new words here end</p>')
   })
 
   it('refuses a change inside a pending deletion, and says it was found, not missing', () => {
-    const doc = '<p>keep <del class="diff-deletion">old words</del><ins class="diff-addition">new</ins> end</p>'
+    const doc = '<p>keep <del class="diff-deletion" data-diff-id="t9">old words</del><ins class="diff-addition" data-diff-id="t10">new</ins> end</p>'
     const r = applyEditBlocksLocally(doc, [{ search: 'old words', replace: 'older words' }])
     expect(r.failed).toHaveLength(1)
     expect(r.underReview).toHaveLength(1)
@@ -642,7 +642,7 @@ describe('applyEditBlocksLocally', () => {
   })
 
   it('never cuts a tag apart', () => {
-    const doc = '<p><ins class="diff-addition">x</ins> keep <em>word</em> end</p>'
+    const doc = '<p><ins class="diff-addition" data-diff-id="t11">x</ins> keep <em>word</em> end</p>'
     const r = applyEditBlocksLocally(doc, [{ search: '<em>word</em>', replace: '<strong>word</strong>' }])
     expect(r.failed).toHaveLength(0)
     expect(stripDiffMarkup(r.html)).toBe('<p>x keep <strong>word</strong> end</p>')
@@ -650,7 +650,7 @@ describe('applyEditBlocksLocally', () => {
   })
 
   it('never cuts an entity apart', () => {
-    const doc = '<p><ins class="diff-addition">x</ins> salt &amp; pepper</p>'
+    const doc = '<p><ins class="diff-addition" data-diff-id="t12">x</ins> salt &amp; pepper</p>'
     const r = applyEditBlocksLocally(doc, [{ search: 'salt &amp; pepper', replace: 'salt &lt; pepper' }])
     expect(r.failed).toHaveLength(0)
     expect(stripDiffMarkup(r.html)).toBe('<p>x salt &lt; pepper</p>')
@@ -658,7 +658,7 @@ describe('applyEditBlocksLocally', () => {
   })
 
   it('refuses a change that would split a paragraph carrying pending markup', () => {
-    const doc = '<p><ins class="diff-addition">x</ins> keep this. change this one.</p>'
+    const doc = '<p><ins class="diff-addition" data-diff-id="t13">x</ins> keep this. change this one.</p>'
     const r = applyEditBlocksLocally(doc, [{ search: 'change this one.', replace: 'one.</p><p>two.' }])
     expect(r.failed).toHaveLength(1)
     expect(r.html).toBe(doc)

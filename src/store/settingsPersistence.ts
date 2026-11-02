@@ -335,6 +335,10 @@ export const loadSavedSidebarOpen = (): boolean => {
   return true
 }
 
+/** Settings' "review the assistant's changes" default (on unless turned off). */
+export const loadSavedReviewEditsDefault = (): boolean =>
+  localStorage.getItem('web_canvas_review_edits_default') !== 'false'
+
 export const loadSavedDebugMode = (): boolean => {
   const saved = localStorage.getItem('web_canvas_debug_mode')
   if (saved !== null) return saved === 'true'

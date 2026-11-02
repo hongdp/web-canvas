@@ -4,7 +4,7 @@
 
 # Web Canvas
 
-**A self-hosted writing workspace where an AI agent works on your whole book — and every change is a diff you review.**
+**A self-hosted writing workspace where an AI agent works on your whole book — and by default every change is a diff you review.**
 
 [![Latest release](https://img.shields.io/github/v/release/hongdp/web-canvas?label=release)](https://github.com/hongdp/web-canvas/releases)
 [![CI](https://github.com/hongdp/web-canvas/actions/workflows/ci.yml/badge.svg)](https://github.com/hongdp/web-canvas/actions/workflows/ci.yml)
@@ -27,8 +27,10 @@ long-form work — multi-chapter novels, documentation, anything with structure:
 - **The agent reads and edits the whole book.** It greps for a scene, reads a
   chapter, consults the outline you pinned, then writes — by paragraph, by
   selection, or a full rewrite — across any chapter, in one turn.
-- **Nothing lands without your review.** Every edit streams in as an inline
-  diff you accept or reject, every turn is snapshotted first, and version
+- **Nothing lands without your review — unless you choose it.** By default
+  every edit streams in as an inline diff you accept or reject. A switch beside
+  the chat input (its default is in Settings) can apply the agent's edits
+  directly instead; either way the chapter is snapshotted first, and version
   history restores any earlier state.
 - **Long sessions stay cheap and coherent.** Each request extends the previous
   one so the provider's prompt cache keeps hitting; history past the window is
@@ -41,8 +43,8 @@ long-form work — multi-chapter novels, documentation, anything with structure:
 A release archive contains the built app, so it needs **Python 3.10+** only.
 
 ```bash
-curl -LO https://github.com/hongdp/web-canvas/releases/download/v1.3.0/web_canvas-1.3.0.tar.gz
-tar xzf web_canvas-1.3.0.tar.gz && cd web_canvas-1.3.0
+curl -LO https://github.com/hongdp/web-canvas/releases/download/v1.4.0/web_canvas-1.4.0.tar.gz
+tar xzf web_canvas-1.4.0.tar.gz && cd web_canvas-1.4.0
 python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
 python3 scripts/api_server.py --serve-dist --port 8080 --storage-dir ./storage
 ```
@@ -64,6 +66,7 @@ no Python, no administrator rights. See [On Windows](#on-windows).
   from the outline"  ──▶  ④ read the pinned outline  ⑤ write #7  ⑥ reply       ◀──  attachments,
                                                                                     the web
                           every write → an inline diff in the editor → you accept / reject / undo
+                          (or, with the switch on Direct, the text itself — undo from version history)
 ```
 
 - **Tools, not one giant prompt.** The model gets `read`, `grep`, `list`,
@@ -113,8 +116,8 @@ Generation always runs on the server, never from the browser.
 1. Download `web_canvas-<version>.tar.gz` and its `.sha256` from
    [Releases](https://github.com/hongdp/web-canvas/releases):
    ```bash
-   sha256sum -c web_canvas-1.2.0.tar.gz.sha256
-   tar xzf web_canvas-1.3.0.tar.gz && cd web_canvas-1.3.0
+   sha256sum -c web_canvas-1.4.0.tar.gz.sha256
+   tar xzf web_canvas-1.4.0.tar.gz && cd web_canvas-1.4.0
    ```
 2. Install the server's dependencies (a virtual environment is recommended):
    ```bash

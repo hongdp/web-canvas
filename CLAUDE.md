@@ -303,6 +303,21 @@ another chapter's text into the open editor (`preview_rewrite`). Per-provider
 settings: `agentTools`, `agentMaxSteps` (0 = unlimited), `continueAfterWrites`
 (default on: a write's result goes back to the model like any tool result,
 and only a reply with no action ends the turn).
+**Direct mode**: the chat input's switch sends `reviewEdits` (Settings holds
+its default, on); off (`RunState.review_edits`), a write commits plain text
+instead of a diff — except on a chapter that already holds pending markup,
+which keeps the new write as a diff too (`applies_directly`), so nothing
+pending is accepted unasked. What makes it reversible is the version
+snapshot taken before the change.
+**A chapter's title IS its leading `<h1>`** whenever the reviewed content
+has one (`utils/titleSync`, mirrored in `wc_text/title_sync`): the title
+follows the reviewed heading (`reviewedH1Text` — pending `<ins>` left out)
+whenever that heading changes, so it follows on Accept, stays on Reject,
+follows Undo, and a direct write renames at once (`_title_follows_heading`).
+A rename (header input, `rename_chapter`) rewrites the `<h1>`, and is
+refused while it has a change under review (`headingUnderReview`). Titles
+may repeat. Nothing is migrated: a title that differs from an unchanged
+heading stays until the heading changes.
 
 **Every turn runs on the server** (`docs/features/backend_authority.md` §4.3;
 phase 4, 2026-10-17, removed the tab's loop and the `serverRuns` switch).
@@ -339,7 +354,8 @@ unfinished starts the next turn (`previousTurnPlan`, `carriedPlanReminder`); a n
 read that no edit followed is nudged once; `delete_chapter` on a chapter
 with text asks with Delete / Keep buttons and only the button deletes (the
 run on `/answer` with `confirm`);
-`rename_chapter` carries a leading `<h1>` that read the old title along;
+`rename_chapter` rewrites the leading `<h1>` too (refused while it is under review or
+the user edited the chapter meanwhile; titles may repeat);
 `ask_user` pauses the run with choices until `/answer`; a message sent while a turn
 runs **steers** it (`AgentRun.steer`, `POST …/runs/{id}/steer`): it lands as
 a user message after the step in flight, and a reply that would have ended
@@ -388,7 +404,8 @@ and `grep` takes `patterns`; a whole rewrite of a plain chapter (bare
 `plan_done` (an attribute on tags); eight look-up-only steps in a row get one
 reminder.
 `replace_text` replaces a word or name across chapters in one call, in the
-text only (`wc_text/text_replace`), each chapter a reviewable diff; `expect`
+text only (`wc_text/text_replace`), each chapter a reviewable diff (as text
+in Direct mode, see **Direct mode** above); `expect`
 refuses on a different count, `preview` only lists.
 `copy_paragraphs` moves or copies a ¶ range as stored (images and list
 entries included) — into another chapter after a named ¶, within the same
@@ -493,6 +510,12 @@ first 6 pictures shown — a hint to save it was measured ignored
 pictures in batches of 8 as side calls and brings back a line each (§2e). `diffHtml` marks an `<img>` like a
 word, so a placed or removed picture is reviewable and Reject undoes it. The Import-from-URL modal and its pipeline
 are gone (2026-10-11): loading a page into a chapter is a chat request.
+A web fragment pasted into the editor has its images imported
+(`PastedImageImport`, `POST /api/web/paste-images`): placeholders dropped,
+each remote src swapped for a server-fetched data URL outside the undo
+history. That endpoint fetches public addresses and only the LAN hosts named
+in `PASTE_IMAGE_LAN_HOSTS`, connecting to the address it checked; the agent's
+tools refuse every private address.
 
 ### Backend API (`scripts/api_server.py`)
 FastAPI with cookie-based sessions (HttpOnly, SameSite=Lax) + CSRF
@@ -632,7 +655,9 @@ Install and operations docs: `README.md`, `docs/deployment.md`.
 
 - [ ] Follows the design principles in `SKILL.md`.
 - [ ] Document editing experience stays smooth; LLM edits remain reviewable
-      (diff) and reversible (undo / version history).
+      (diff) and reversible (undo / version history) — in Direct mode
+      (`reviewEdits: false`) reversible from the version snapshot, and pending
+      diffs are never accepted unasked.
 - [ ] Works in both light and dark mode.
 - [ ] Unit tests added for new functionality; no regressions (`npm test` green).
 - [ ] `npm run build` / type-check passes; no secrets in the diff.

@@ -346,8 +346,10 @@ def test_rename_and_replace():
     fake = FakeBook("<p>alpha</p>", chapters=[{"id": "doc-2", "title": "第二章 进城", "content": "<h1>第二章 进城</h1><p>old</p>"}])
     update, rename = DOCUMENT_WRITE_TOOLS[0], BOOK_TOOLS[-1]
     run_tool(update, {"new_chapter": "第二章 入城", "html": "<h1>第二章 入城</h1><p>new</p>"}, fake.ctx)
+    # Titles may repeat: a plain rename to a taken title goes through, and says how to replace instead.
     out = run_tool(rename, {"chapter": "3", "title": "第二章 进城"}, fake.ctx)
-    assert out["ok"] is False and "replace=true" in out["content"]
+    assert out["ok"] and "replace=true" in out["content"]
+    assert strip_diff_markup(fake.last_write("new-1")) == "<h1>第二章 进城</h1><p>new</p>"
     out = run_tool(rename, {"chapter": "3", "title": "第二章 进城", "replace": True}, fake.ctx)
     assert out["ok"], out
     assert fake.removed == ["new-1"]
@@ -495,15 +497,19 @@ def test_a_deletion_runs_after_the_renames_of_its_reply():
     assert eight["title"] == "第7章　雨夜" and eight["content"] == "<h1>第7章　雨夜</h1><p>eight</p>"
 
 
-def test_rename_carries_a_heading_that_read_the_old_title():
+def test_rename_rewrites_the_leading_heading():
+    """The title IS the leading <h1> (titleSync.ts): a rename rewrites it, whatever it read."""
     fake = FakeBook("<p>alpha</p>", chapters=[{"id": "doc-2", "title": "第8章　雨夜", "content": "<h1>第8章　雨夜</h1><p>x</p>"},
-                                            {"id": "doc-3", "title": "第9章", "content": "<h1>序幕</h1><p>y</p>"}])
+                                            {"id": "doc-3", "title": "第9章", "content": "<h1>序幕</h1><p>y</p>"},
+                                            {"id": "doc-4", "title": "No heading", "content": "<p>z</p>"}])
     rename = BOOK_TOOLS[-1]
     out = run_tool(rename, {"chapter": "2", "title": "第7章　雨夜"}, fake.ctx)
-    assert out["ok"] and "now reads the new one" in out["content"]
+    assert out["ok"] and "now reads the new title" in out["content"]
     assert fake.book[1]["content"] == "<h1>第7章　雨夜</h1><p>x</p>" and fake.book[1]["title"] == "第7章　雨夜"
-    kept = run_tool(rename, {"chapter": "3", "title": "第8章"}, fake.ctx)
-    assert 'still reads "序幕"' in kept["content"] and fake.book[2]["content"] == "<h1>序幕</h1><p>y</p>"
+    mismatched = run_tool(rename, {"chapter": "3", "title": "第8章"}, fake.ctx)
+    assert mismatched["ok"] and fake.book[2]["content"] == "<h1>第8章</h1><p>y</p>"
+    bare = run_tool(rename, {"chapter": "4", "title": "Titled"}, fake.ctx)
+    assert bare["ok"] and fake.book[3]["content"] == "<p>z</p>" and fake.book[3]["title"] == "Titled"
 
 
 # ── the run ───────────────────────────────────────────────────────────────────
@@ -655,6 +661,16 @@ def test_snapshot_and_restore_continue_from_the_last_completed_step():
     asyncio.run(h2.run.resume())
     assert h2.summary["steps"] == 2 and h2.summary["trace"] == ["read 1"]
     assert h2.requests[0][2]["toolCalls"][0]["id"] == "c1"
+
+
+def test_the_runs_own_heading_changes_survive_a_restart():
+    h = Harness([calls("r", ("c1", "read_chapter", '{"chapter":"1"}'))], guard=lambda run: {"reason": "x"} if run.steps_taken == 1 else None)
+    asyncio.run(h.run.start())
+    h.run.ctx.run.heading_changed.add("doc-2")
+    snap = json.loads(json.dumps(h.run.snapshot()))
+    h2 = Harness([DONE])
+    h2.run.restore(snap, lambda doc_id: next((c["content"] for c in h2.fake.book if c["id"] == doc_id), None))
+    assert h2.run.ctx.run.heading_changed == {"doc-2"}
 
 
 def test_cancel_ends_the_run_without_dropping_created_chapters():
@@ -1015,6 +1031,277 @@ def test_edit_paragraphs_changes_paragraphs_by_number_and_refuses_a_stale_anchor
     fake3 = _efficiency_book()
     none = run_tool(edit_paragraphs_tool, {"chapter": "4", "edits": [{"paragraph": 3, "action": "delete", "starts_with": "二"}]}, fake3.ctx)
     assert not none["ok"] and fake3.last_write("doc-4") is None and "1 anchor out of date" in none["trace"]
+
+
+def test_writes_without_review_land_as_text_and_a_new_heading_renames_the_chapter():
+    fake = _efficiency_book()
+    fake.ctx.run.review_edits = False
+    out = run_tool(edit_paragraphs_tool, {"chapter": "4", "edits": [
+        {"paragraph": 1, "action": "insert_before", "html": "<h1>Chapter Four: Morning</h1>", "starts_with": "一"},
+        {"paragraph": 2, "action": "replace", "html": "<p>贰。</p>", "starts_with": "二"}]}, fake.ctx)
+    assert out["ok"]
+    assert fake.last_write("doc-4") == "<h1>Chapter Four: Morning</h1><p>一。</p><p>贰。</p><p>三。</p><p>四。</p><p>五。</p>"
+    assert "data-diff" not in fake.last_write("doc-4")
+    assert next(c for c in fake.book if c["id"] == "doc-4")["title"] == "Chapter Four: Morning"
+    # A body edit under a heading that differs from a title the writer chose leaves the title alone.
+    chapter = next(c for c in fake.book if c["id"] == "doc-4")
+    chapter["title"] = "My Own Title"
+    run_tool(edit_paragraphs_tool, {"chapter": "4", "edits": [{"paragraph": 3, "action": "replace", "html": "<p>叁。</p>", "starts_with": "三"}]}, fake.ctx)
+    assert chapter["title"] == "My Own Title"
+
+
+def test_a_heading_under_review_does_not_rename_and_a_taken_title_may_be_shared():
+    reviewed = _efficiency_book()
+    run_tool(edit_paragraphs_tool, {"chapter": "4", "edits": [
+        {"paragraph": 1, "action": "insert_before", "html": "<h1>Chapter Four: Morning</h1>", "starts_with": "一"}]}, reviewed.ctx)
+    assert "data-diff" in reviewed.last_write("doc-4")
+    assert next(c for c in reviewed.book if c["id"] == "doc-4")["title"] == "第四章"
+    direct = _efficiency_book()
+    direct.ctx.run.review_edits = False
+    run_tool(edit_paragraphs_tool, {"chapter": "4", "edits": [
+        {"paragraph": 1, "action": "insert_before", "html": "<h1>第三章</h1>", "starts_with": "一"}]}, direct.ctx)
+    assert next(c for c in direct.book if c["id"] == "doc-4")["title"] == "第三章"
+
+
+from wc_text.diff_resolution import resolve_diff_markup_in_html  # noqa: E402
+
+
+def _chapter(fake: FakeBook, doc_id: str) -> Dict[str, Any]:
+    return next(c for c in fake.book if c["id"] == doc_id)
+
+
+def test_review_off_keeps_a_pending_heading_pending_and_does_not_rename():
+    pending = '<h1><ins class="diff-addition" data-diff-id="p1">Chapter Four: Dusk</ins></h1><p>一。</p><p>二。</p>'
+    fake = FakeBook("<p>start</p>", chapters=[{"id": "doc-4", "title": "第四章", "content": pending}])
+    fake.ctx.run.review_edits = False
+    out = run_tool(edit_paragraphs_tool, {"chapter": "2", "edits": [{"paragraph": 3, "action": "replace", "html": "<p>贰。</p>", "starts_with": "二"}]}, fake.ctx)
+    assert out["ok"] and "waiting for the user's review" in out["content"]
+    written = fake.last_write("doc-4")
+    assert 'data-diff-id="p1"' in written or "Chapter Four: Dusk</ins>" in written
+    assert "data-diff" in written and "贰。" in written
+    assert _chapter(fake, "doc-4")["title"] == "第四章"
+
+
+def test_review_off_keeps_an_earlier_pending_deletion():
+    pending = '<p><del class="diff-deletion" data-diff-id="p2">Old line.</del><ins class="diff-addition" data-diff-id="p3">New line.</ins></p><p>Other.</p>'
+    fake = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "Two", "content": pending}])
+    fake.ctx.run.review_edits = False
+    run_tool(edit_paragraphs_tool, {"chapter": "2", "edits": [{"paragraph": 2, "action": "replace", "html": "<p>Others.</p>", "starts_with": "Other"}]}, fake.ctx)
+    written = fake.last_write("doc-2")
+    assert "<del" in written
+    assert resolve_diff_markup_in_html(written, "reject") == "<p>Old line.</p><p>Other.</p>"
+    assert resolve_diff_markup_in_html(written, "accept") == "<p>New line.</p><p>Others.</p>"
+
+
+def test_review_off_rename_is_reported_and_the_old_title_still_resolves():
+    fake = _efficiency_book()
+    fake.ctx.run.review_edits = False
+    out = run_tool(edit_paragraphs_tool, {"chapter": "4", "edits": [
+        {"paragraph": 1, "action": "insert_before", "html": "<h1>Chapter Four: Morning</h1>", "starts_with": "一"}]}, fake.ctx)
+    assert 'now titled "Chapter Four: Morning"' in out["content"]
+    again = run_tool(edit_paragraphs_tool, {"chapter": "第四章", "edits": [{"paragraph": 2, "action": "replace", "html": "<p>壹。</p>", "starts_with": "一"}]}, fake.ctx)
+    assert again["ok"], again
+    assert "壹。" in fake.last_write("doc-4") and len(fake.book) == 4
+
+
+def test_review_off_selection_rewrite_lands_as_text():
+    fake = FakeBook("<p>Keep this. Change this.</p><p>other</p>", selected_text="Change this.")
+    fake.ctx.run.review_edits = False
+    _, edit, replace = DOCUMENT_WRITE_TOOLS
+    assert run_tool(replace, {"html": "<p>Changed.</p>"}, fake.ctx)["ok"]
+    assert fake.last_write("doc-1") == "<p>Keep this. Changed.</p><p>other</p>"
+    assert run_tool(edit, {"edits": [{"search": "<p>other</p>", "replace": "<p>others</p>"}]}, fake.ctx)["ok"]
+    assert fake.last_write("doc-1") == "<p>Keep this. Changed.</p><p>others</p>"
+
+
+def test_review_off_results_do_not_promise_a_review_and_rename_chapter_writes_text():
+    from wc_agent.tools.document_writes import rename_chapter_tool, replace_text_tool
+    fake = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "Old Name", "content": "<h1>Old Name</h1><p>A cat sat.</p>"}])
+    fake.ctx.run.review_edits = False
+    out = run_tool(replace_text_tool, {"find": "cat", "replace": "dog", "chapters": ["2"], "expect": 1}, fake.ctx)
+    assert out["ok"] and "applied directly" in out["content"] and "reviews" not in out["content"]
+    renamed = run_tool(rename_chapter_tool, {"chapter": "2", "title": "New Name"}, fake.ctx)
+    assert renamed["ok"], renamed
+    assert fake.last_write("doc-2") == "<h1>New Name</h1><p>A dog sat.</p>"
+
+
+def test_review_off_snapshots_the_start_chapter_once():
+    fake = FakeBook("<p>One.</p><p>Two.</p>")
+    run_tool(edit_paragraphs_tool, {"chapter": "1", "edits": [{"paragraph": 1, "action": "replace", "html": "<p>Uno.</p>", "starts_with": "One"}]}, fake.ctx)
+    assert fake.snapshots == []  # a diff on the start chapter: the tab's version and Reject cover it
+    direct = FakeBook("<p>One.</p><p>Two.</p>")
+    direct.ctx.run.review_edits = False
+    for n, text in ((1, "One"), (2, "Two")):
+        run_tool(edit_paragraphs_tool, {"chapter": "1", "edits": [{"paragraph": n, "action": "replace", "html": "<p>x</p>", "starts_with": text}]}, direct.ctx)
+    assert direct.snapshots == ["doc-1"]
+    selection = FakeBook("<p>Keep this. Change this.</p>", selected_text="Change this.")
+    selection.ctx.run.review_edits = False
+    run_tool(DOCUMENT_WRITE_TOOLS[2], {"html": "<p>Changed.</p>"}, selection.ctx)
+    assert selection.snapshots == ["doc-1"]
+
+
+def test_rename_chapter_is_refused_while_the_heading_is_under_review():
+    from wc_agent.tools.document_writes import rename_chapter_tool
+    pending = '<h1><del class="diff-deletion" data-diff-id="a">Old Name</del><ins class="diff-addition" data-diff-id="b">New Name</ins></h1><p>x</p>'
+    fake = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "Old Name", "content": pending}])
+    out = run_tool(rename_chapter_tool, {"chapter": "2", "title": "Custom"}, fake.ctx)
+    assert not out["ok"] and "under review" in out["trace"]
+    assert _chapter(fake, "doc-2")["title"] == "Old Name" and _chapter(fake, "doc-2")["content"] == pending
+
+
+def test_review_off_heading_change_renames_even_a_title_that_differed():
+    fake = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "3. The Storm", "content": "<h1>The Storm</h1><p>Rain.</p>"}])
+    fake.ctx.run.review_edits = False
+    out = run_tool(edit_paragraphs_tool, {"chapter": "2", "edits": [
+        {"paragraph": 1, "action": "replace", "html": "<h1>The Great Storm</h1>", "starts_with": "The Storm"}]}, fake.ctx)
+    assert out["ok"] and 'now titled "The Great Storm"' in out["content"]
+    assert _chapter(fake, "doc-2")["title"] == "The Great Storm"
+    # A body edit under an unchanged heading leaves a differing title alone (nothing is migrated).
+    other = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "3. The Storm", "content": "<h1>The Storm</h1><p>Rain.</p>"}])
+    other.ctx.run.review_edits = False
+    run_tool(edit_paragraphs_tool, {"chapter": "2", "edits": [{"paragraph": 2, "action": "replace", "html": "<p>Hail.</p>", "starts_with": "Rain"}]}, other.ctx)
+    assert _chapter(other, "doc-2")["title"] == "3. The Storm"
+
+
+def test_a_mode_change_mid_run_rebases_the_chapters():
+    from wc_agent.tools.document_writes import set_review_mode
+    on_off = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "Two", "content": "<p>Alpha.</p><p>Beta.</p>"}])
+    run_tool(edit_paragraphs_tool, {"chapter": "2", "edits": [{"paragraph": 1, "action": "replace", "html": "<p>A.</p>", "starts_with": "Alpha"}]}, on_off.ctx)
+    set_review_mode(on_off.ctx, False)
+    run_tool(edit_paragraphs_tool, {"chapter": "2", "edits": [{"paragraph": 2, "action": "replace", "html": "<p>B.</p>", "starts_with": "Beta"}]}, on_off.ctx)
+    # The first, reviewed change is not accepted by the direct write: Reject still restores it.
+    assert resolve_diff_markup_in_html(on_off.last_write("doc-2"), "reject").startswith("<p>Alpha.</p>")
+    off_on = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "Two", "content": "<p>Alpha.</p><p>Beta.</p>"}])
+    off_on.ctx.run.review_edits = False
+    run_tool(edit_paragraphs_tool, {"chapter": "2", "edits": [{"paragraph": 1, "action": "replace", "html": "<p>A.</p>", "starts_with": "Alpha"}]}, off_on.ctx)
+    set_review_mode(off_on.ctx, True)
+    run_tool(edit_paragraphs_tool, {"chapter": "2", "edits": [{"paragraph": 2, "action": "replace", "html": "<p>B.</p>", "starts_with": "Beta"}]}, off_on.ctx)
+    # The direct change stays applied: only the new one is under review.
+    assert resolve_diff_markup_in_html(off_on.last_write("doc-2"), "reject") == "<p>A.</p><p>Beta.</p>"
+
+
+def test_a_mode_change_leaves_a_chapter_the_user_edited_to_be_refused():
+    from wc_agent.tools.document_writes import set_review_mode, update_document_tool
+    fake = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "Two", "content": "<p>Alpha.</p><p>Beta.</p>"}])
+    fake.ctx.run.html_shown.add("doc-2")
+    run_tool(edit_paragraphs_tool, {"chapter": "2", "edits": [{"paragraph": 1, "action": "replace", "html": "<p>A.</p>", "starts_with": "Alpha"}]}, fake.ctx)
+    fake.user_edits("doc-2", fake.last_write("doc-2") + "<p>The user typed this.</p>")
+    set_review_mode(fake.ctx, False)
+    out = run_tool(update_document_tool, {"chapter": "2", "html": "<p>A stale rewrite.</p>"}, fake.ctx)
+    assert not out["ok"] and "edited" in out["content"]
+    assert "The user typed this." in _chapter(fake, "doc-2")["content"]
+
+
+def test_a_mode_change_on_a_selection_turn_keeps_the_earlier_hunk_pending():
+    from wc_agent.tools.document_writes import set_review_mode
+    fake = FakeBook("<p>Keep this. Change this.</p><p>other</p>", selected_text="Change this.")
+    _, edit, replace = DOCUMENT_WRITE_TOOLS
+    assert run_tool(replace, {"html": "<p>Changed.</p>"}, fake.ctx)["ok"]
+    assert "data-diff" in fake.last_write("doc-1")
+    set_review_mode(fake.ctx, False)
+    assert run_tool(edit, {"edits": [{"search": "<p>other</p>", "replace": "<p>others</p>"}]}, fake.ctx)["ok"]
+    written = fake.last_write("doc-1")
+    assert resolve_diff_markup_in_html(written, "reject").startswith("<p>Keep this. Change this.</p>")
+
+
+def test_rename_chapter_allows_a_shared_title_and_fixes_a_mismatched_heading():
+    from wc_agent.tools.document_writes import rename_chapter_tool
+    fake = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "Harbor", "content": "<h1>Harbor</h1><p>x</p>"},
+                                             {"id": "doc-3", "title": "Hills", "content": "<h1>An old heading</h1><p>y</p>"}])
+    shared = run_tool(rename_chapter_tool, {"chapter": "3", "title": "Harbor"}, fake.ctx)
+    assert shared["ok"] and _chapter(fake, "doc-3")["title"] == "Harbor"
+    assert _chapter(fake, "doc-3")["content"] == "<h1>Harbor</h1><p>y</p>"
+    assert "doc-3" in fake.snapshots  # the heading it overwrote read something else: a version keeps it
+    same = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "Harbor", "content": "<h1>Old heading</h1><p>x</p>"}])
+    out = run_tool(rename_chapter_tool, {"chapter": "2", "title": "Harbor"}, same.ctx)
+    assert out["ok"] and _chapter(same, "doc-2")["content"] == "<h1>Harbor</h1><p>x</p>"
+
+
+def test_rename_chapter_refuses_a_chapter_the_user_edited_meanwhile():
+    from wc_agent.tools.document_writes import rename_chapter_tool
+    fake = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "Harbor", "content": "<h1>Harbor</h1><p>x</p>"}])
+    run_tool(read_chapter_tool, {"chapters": ["2"]}, fake.ctx)
+    fake.ctx.run.known["doc-2"] = "<h1>Harbor</h1><p>x</p>"
+    fake.user_edits("doc-2", "<h1>Harbor</h1><p>x</p><p>New paragraph.</p>")
+    out = run_tool(rename_chapter_tool, {"chapter": "2", "title": "Bay"}, fake.ctx)
+    assert not out["ok"] and "edited" in out["content"]
+    assert _chapter(fake, "doc-2")["title"] == "Harbor" and _chapter(fake, "doc-2")["content"].startswith("<h1>Harbor</h1>")
+
+
+def test_renaming_the_runs_own_pending_heading_leaves_the_title_to_the_review():
+    from wc_agent.tools.document_writes import rename_chapter_tool
+    from wc_text.title_sync import reviewed_h1_text
+    fake = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "Old", "content": "<h1>Old</h1><p>Body.</p>"}])
+    run_tool(edit_paragraphs_tool, {"chapter": "2", "edits": [{"paragraph": 1, "action": "replace", "html": "<h1>New</h1>", "starts_with": "Old"}]}, fake.ctx)
+    fake.ctx.run.docs.clear()  # a rebase or a restart: the run's own change is still recognised
+    out = run_tool(rename_chapter_tool, {"chapter": "2", "title": "Newer"}, fake.ctx)
+    assert out["ok"] and "accepts" in out["content"]
+    stored = _chapter(fake, "doc-2")["content"]
+    assert _chapter(fake, "doc-2")["title"] == "Old"
+    rejected = resolve_diff_markup_in_html(stored, "reject")
+    assert reviewed_h1_text(rejected) == _chapter(fake, "doc-2")["title"]
+    assert reviewed_h1_text(resolve_diff_markup_in_html(stored, "accept")) == "Newer"
+
+
+def test_a_repeated_exact_title_is_ambiguous_everywhere():
+    from wc_agent.tools.document_writes import rename_chapter_tool
+    fake = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "Harbor", "content": "<p>a</p>"},
+                                             {"id": "doc-3", "title": "Harbor", "content": "<p>b</p>"},
+                                             {"id": "doc-4", "title": "Shore", "content": "<p>c</p>"}])
+    by_title = run_tool(edit_paragraphs_tool, {"chapter": "Harbor", "edits": [{"paragraph": 1, "action": "replace", "html": "<p>x</p>", "starts_with": "a"}]}, fake.ctx)
+    assert not by_title["ok"] and "matches 2 chapters" in by_title["content"]
+    from wc_text.chapters import resolve_chapter
+    # Exact twins beside a longer title: still ambiguous, never the first twin.
+    twins = [{"id": "a", "title": "Harbor"}, {"id": "b", "title": "Harbor"}, {"id": "c", "title": "Harbor Town"}]
+    assert isinstance(resolve_chapter("Harbor", twins), str) and "matches 2 chapters" in resolve_chapter("Harbor", twins)
+    new = run_tool(DOCUMENT_WRITE_TOOLS[0], {"new_chapter": "Harbor", "html": "<p>z</p>"}, fake.ctx)
+    assert not new["ok"] and "2 chapters are titled" in new["content"]
+    fake.ctx.run.created.add("doc-4")
+    replace = run_tool(rename_chapter_tool, {"chapter": "4", "title": "Harbor", "replace": True}, fake.ctx)
+    assert not replace["ok"] and "not clear which one" in replace["content"]
+
+
+def test_renaming_to_what_the_runs_pending_heading_already_reads_succeeds():
+    from wc_agent.tools.document_writes import rename_chapter_tool
+    fake = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "Chapter 2", "content": "<h1>Chapter 2</h1><p>Body.</p>"}])
+    run_tool(edit_paragraphs_tool, {"chapter": "2", "edits": [{"paragraph": 1, "action": "replace", "html": "<h1>Chapter 3</h1>", "starts_with": "Chapter 2"}]}, fake.ctx)
+    out = run_tool(rename_chapter_tool, {"chapter": "2", "title": "Chapter 3"}, fake.ctx)
+    assert out["ok"] and "already reads" in out["content"] and not out.get("retryable")
+
+
+def test_renaming_a_selection_turns_pending_heading_is_refused_and_keeps_the_rewrite():
+    from wc_agent.tools.document_writes import rename_chapter_tool
+    fake = FakeBook("<h1>Old</h1><p>Keep this. Change this.</p>", selected_text="Change this.")
+    _, edit, replace = DOCUMENT_WRITE_TOOLS
+    assert run_tool(replace, {"html": "<p>Changed.</p>"}, fake.ctx)["ok"]
+    assert run_tool(edit, {"edits": [{"search": "<h1>Old</h1>", "replace": "<h1>New</h1>"}]}, fake.ctx)["ok"]
+    assert "doc-1" in fake.ctx.run.heading_changed
+    rewritten = fake.last_write("doc-1")
+    same = run_tool(rename_chapter_tool, {"chapter": "1", "title": "New"}, fake.ctx)
+    assert same["ok"] and "already reads" in same["content"]
+    out = run_tool(rename_chapter_tool, {"chapter": "1", "title": "Newer"}, fake.ctx)
+    assert not out["ok"] and "selection" in out["content"]
+    assert fake.last_write("doc-1") == rewritten
+    assert resolve_diff_markup_in_html(rewritten, "accept") == "<h1>New</h1><p>Keep this. Changed.</p>"
+
+
+def test_new_chapter_under_an_existing_chapters_old_title_creates_a_new_one():
+    fake = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "Harbor", "content": "<h1>Harbor</h1><p>x</p>"}])
+    fake.ctx.run.review_edits = False
+    run_tool(edit_paragraphs_tool, {"chapter": "2", "edits": [{"paragraph": 1, "action": "replace", "html": "<h1>Bay</h1>", "starts_with": "Harbor"}]}, fake.ctx)
+    assert _chapter(fake, "doc-2")["title"] == "Bay"
+    out = run_tool(DOCUMENT_WRITE_TOOLS[0], {"new_chapter": "Harbor", "html": "<p>A new chapter.</p>"}, fake.ctx)
+    assert out["ok"], out
+    assert _chapter(fake, "doc-2")["content"] == "<h1>Bay</h1><p>x</p>" and fake.created == 1
+
+
+def test_review_off_wording_follows_a_chapter_kept_as_a_diff():
+    from wc_agent.tools.document_writes import replace_text_tool
+    pending = '<p><ins class="diff-addition" data-diff-id="p">A cat sat.</ins></p>'
+    fake = FakeBook("<p>start</p>", chapters=[{"id": "doc-2", "title": "Two", "content": pending}])
+    fake.ctx.run.review_edits = False
+    out = run_tool(replace_text_tool, {"find": "cat", "replace": "dog", "chapters": ["2"], "expect": 1}, fake.ctx)
+    assert out["ok"] and "each a change the user reviews" in out["content"] and "chapter(s), applied directly" not in out["content"]
 
 
 def test_a_card_is_read_and_edited_entry_by_entry_and_a_slipped_anchor_lands():

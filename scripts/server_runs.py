@@ -39,7 +39,7 @@ from wc_agent.registry import ToolRegistry, to_tool_specs
 from wc_agent.run import AgentRun, StepOutput, StepUnavailable, offered_tools_for
 from wc_agent.tools.ask_user import ask_user_tool
 from wc_agent.tools.book_reads import BOOK_TOOLS
-from wc_agent.tools.document_writes import (DOCUMENT_WRITE_TOOLS, commit_doc, doc_state, edit_paragraphs_tool, preview_rewrite, preview_selection_with_count,
+from wc_agent.tools.document_writes import (DOCUMENT_WRITE_TOOLS, applies_directly, commit_doc, set_review_mode, doc_state, edit_paragraphs_tool, preview_rewrite, preview_selection_with_count,
                                             replace_text_tool, user_edited)
 from wc_agent.tools.paragraph_moves import PARAGRAPH_MOVE_TOOLS
 from wc_agent.tools.plan import plan_tool
@@ -238,6 +238,9 @@ class Run:
             "assistantMessageId": self.request.get("assistantMessageId"), "prompt": self.request.get("prompt"),
             "activeDocumentId": self.request.get("activeDocumentId"), "selectedText": self.request.get("selectedText") or "",
             "clientId": self.request.get("clientId"), "record": self.record, "pause": self.pause, "error": self.error,
+            # The run's own review mode: a queued run keeps the one it was sent with, and the chat input's held
+            # switch shows the running run's (runInFlight.runningReviewMode).
+            "reviewEdits": self.request.get("reviewEdits") is not False,
         }
 
     def detail(self) -> Dict[str, Any]:
@@ -609,11 +612,27 @@ class RunEngine:
         if run.job is not None:
             run.job.abort()
 
-    def resume(self, run: Run) -> bool:
+    @staticmethod
+    def _set_review_edits(run: Run, review_edits: Optional[bool]) -> None:
+        """A paused run continues in the review mode the tab shows now (the chat input's switch).
+
+        Problem: a run kept the mode it started with, so the switch had to be held while any run
+          was paused — and a paused run nobody resumed held it through every later turn.
+        Fix: a resume and an answer carry the switch; the stored request (a rebuild reads it) and the
+          live run state both take it.
+        """
+        if review_edits is None:
+            return
+        run.request["reviewEdits"] = review_edits
+        if run.agent is not None:
+            set_review_mode(run.agent.ctx, review_edits)
+
+    def resume(self, run: Run, review_edits: Optional[bool] = None) -> bool:
         if run.status != "paused":
             return False
         if self.running(run.username, run.book_id) is not None:
             return False
+        self._set_review_edits(run, review_edits)
         run.status = "running"
         # The user saw what it was repeating and chose to go on: that step goes without the check.
         run.skip_loop_check_once = (run.pause or {}).get("reason") == "repeating_output"
@@ -708,6 +727,7 @@ class RunEngine:
         ports.original = chapters[index]["content"]
         ports.load_image_numbers(chapters)
         ctx = ToolContext(ports, ports, ports, ports, _Ui(ports), create_run_state(doc_id), polish=_PolishPort(self, run))
+        ctx.run.review_edits = run.request.get("reviewEdits") is not False
         # Not the start chapter for commit_doc: the polish takes its version snapshot here, before the change.
         target = {"id": doc_id, "title": chapters[index]["title"], "number": index + 1, "isStart": False}
         self.publish(run, "started", {"run": run.summary()})
@@ -723,9 +743,12 @@ class RunEngine:
             ctx.ui.writing(None)
             ports.progress(None)
         discarded = user_edited(ctx, doc_id)
+        kept_for_review = False
         if outcome["polished"] > 0 and not discarded:
             st.html = ctx.images.restore(outcome["html"])
             st.dirty = True
+            # Its own signal, not ctx.run.notes: those carry other notes too (a rename by heading).
+            kept_for_review = not ctx.run.review_edits and not applies_directly(ctx, st.original)
             commit_doc(ctx, target, st)
         polished = 0 if discarded else outcome["polished"]
         line = f"✨ polished {cite} ({polished} of {outcome['chunks']} chunk(s) rewritten)"
@@ -733,7 +756,13 @@ class RunEngine:
             ((f"保留初稿的段落：{'；'.join(outcome['kept'])}" if zh else f"Kept as drafted — {'; '.join(outcome['kept'])}") if outcome["kept"] else ""),
             (("⏹️ 已停止，未完成的段落保留初稿。" if zh else "⏹️ Stopped; unfinished chunks kept their draft.") if outcome["stopped"] else ""),
             (("你在润色期间改动了这一章，润色结果已丢弃。" if zh else "You edited the chapter while it was being polished, so the polish was discarded.") if discarded else ""),
+            # commit_doc kept the polish as a diff on a chapter with changes still under review
+            # (applies_directly): no tool result carries that here, so the bubble says it. A polish
+            # leaves headings as they are, so it never renames the chapter.
+            (("这一章还有待审阅的修改，所以润色结果也以 diff 显示，等你审阅。" if zh else "The chapter has changes still under review, so the polish was added to them as a diff to review.")
+             if kept_for_review else ""),
         ] if n)
+        ctx.run.notes.clear()
         status = "stopped" if outcome["stopped"] else "done"
         run.record = {"status": status, "steps": 1, "trace": [line],
                       "touched": [{"documentId": doc_id, "titleAtRun": target["title"], "kind": "polished",
@@ -792,6 +821,7 @@ class RunEngine:
                                    text_seen=server_context.text_seen_in_context(chapters, assembled["inContextIds"]))
         # The pages the user linked are the turn's sources: web_read keeps them as attachments (attachments_and_web.md §2d).
         ctx.run.user_urls = urls_in_text(req["prompt"])
+        ctx.run.review_edits = req.get("reviewEdits") is not False
         ports.last_outline = chapter_outline(chapters)
         for doc_id in ctx.run.known:
             ports.watched[doc_id] = next((c["revision"] for c in chapters if c["id"] == doc_id), 0)
@@ -1088,7 +1118,7 @@ class RunEngine:
             reason["confirm"] = question["confirm"]
         self.on_paused(run, reason, progress)
 
-    def answer(self, run: Run, answer: str, confirm: bool = False) -> bool:
+    def answer(self, run: Run, answer: str, confirm: bool = False, review_edits: Optional[bool] = None) -> bool:
         """Continue a run paused on a question. `confirm` is the Delete button of a delete_chapter question."""
         # Problem: a run paused on a question when the API restarted came back from the database with no
         #   agent, and every answer was refused (409 "not waiting for an answer") — the question could never
@@ -1100,6 +1130,7 @@ class RunEngine:
             return False
         if self.running(run.username, run.book_id) is not None:
             return False
+        self._set_review_edits(run, review_edits)
         run.status = "running"
         run.pause = None
         run.unattended_steps = 0
@@ -1481,6 +1512,8 @@ def _validate_request(body: Any) -> Dict[str, Any]:
         "contextWindowTokens": body.get("contextWindowTokens") if isinstance(body.get("contextWindowTokens"), int) else None,
         "clientId": body.get("clientId") if isinstance(body.get("clientId"), str) else None,
         "polish": _polish_request(body.get("polish")),
+        # The chat input's switch: false applies the run's writes without review (no diff to accept).
+        "reviewEdits": body.get("reviewEdits") is not False,
     }
 
 
@@ -1556,11 +1589,21 @@ async def stop_run(request: Request, book_id: str, run_id: str):
     return {"success": True, "run": run.summary(), "queueHeld": engine.queue_is_held(username, run.book_id)}
 
 
+def _review_edits_of(body: Any) -> Optional[bool]:
+    """The review switch a resume or an answer carries (its current value in the tab), or None."""
+    value = body.get("reviewEdits") if isinstance(body, dict) else None
+    return value if isinstance(value, bool) else None
+
+
 @router.post("/api/books/{book_id}/runs/{run_id}/resume")
 async def resume_run(request: Request, book_id: str, run_id: str):
     username = get_authenticated_username(request)
     run = _run_or_404(username, run_id)
-    if not engine.resume(run):
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if not engine.resume(run, review_edits=_review_edits_of(body)):
         raise HTTPException(status_code=409, detail="This run is not paused, or another run is active.")
     return {"success": True, "run": run.summary()}
 
@@ -1576,7 +1619,7 @@ async def answer_run(request: Request, book_id: str, run_id: str):
     answer = body.get("answer") if isinstance(body, dict) else None
     if not isinstance(answer, str) or not js_trim(answer):
         raise HTTPException(status_code=400, detail="answer must be a non-empty string.")
-    if not engine.answer(run, js_trim(answer), confirm=body.get("confirm") is True):
+    if not engine.answer(run, js_trim(answer), confirm=body.get("confirm") is True, review_edits=_review_edits_of(body)):
         raise HTTPException(status_code=409, detail="This run is not waiting for an answer, or another run is active.")
     return {"success": True, "run": run.summary()}
 

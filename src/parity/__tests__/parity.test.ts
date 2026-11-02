@@ -25,7 +25,7 @@ import {
 import { supportedReasoningEfforts, resolveReasoningEffort, reasoningBudgetTokens, anthropicThinking, geminiThinking, moonshotThinking } from '../../utils/reasoningEffort'
 import { hashContent, planLedgerTurn, ledgerChapterIds, orderAdmissionsByStability, type ContextLedger, type LedgerDocLike, type LedgerEntry } from '../../utils/contextLedger'
 import { resolveDocumentProtocol, type DocumentProtocol } from '../../utils/protocolChoice'
-import { leadingH1Text, contentWithRenamedHeading } from '../../utils/titleSync'
+import { leadingH1Text, contentWithRenamedHeading, reviewedH1Text, titleFollowingHeading, headingUnderReview } from '../../utils/titleSync'
 import { splitStreamingResponse, buildCompletionWarnings, NO_ACTION_RETRY_INSTRUCTION, MAX_NO_ACTION_RETRIES, ASSISTANT_PLACEHOLDER, INTERRUPTED_NOTICE, RECONNECT_FAILED_NOTICE, STEP_LIMIT_NOTE } from '../../hooks/chat/streamHandlers'
 
 const FIXTURES = resolve(dirname(fileURLToPath(import.meta.url)), '../../../scripts/parity/fixtures')
@@ -244,7 +244,9 @@ const MODULES: Module[] = [
         [CHAPTER, CHAPTER.replace('风从巷口灌进来', '雨从檐角落下来').replace('<li>一</li>', '<li>壹</li>')],
         ['<h1>T</h1><p>x</p>', '<h2>T</h2><p>x</p>'], ['<p>a</p>', '<p>a</p><ul><li>b</li></ul>']
       ], o => normalizeDiffIds(o as string)),
-      strip_diff_markup: run(stripDiffMarkup, [[DIFFED], ['<p>plain</p>'], [''], ['<p><ins>not a diff</ins> <del>either</del></p>']])
+      strip_diff_markup: run(stripDiffMarkup, [[DIFFED], ['<p>plain</p>'], [''], ['<p><ins>not a diff</ins> <del>either</del></p>'],
+        ['<p><ins class="diff-addition">pasted, no id</ins> <del class="diff-deletion">kept</del></p>'],
+        ['<p><ins class="diff-addition" data-diff-id="d1">real</ins><del class="diff-deletion" data-diff-id="d2">gone</del></p>']])
     }
   },
   {
@@ -295,7 +297,42 @@ const MODULES: Module[] = [
     module: 'title_sync',
     cases: {
       leading_h1_text: run(leadingH1Text, [['<h1>第一章 启程</h1><p>x</p>'], ['  <h1 class="t">A &amp; <em>B</em><del>gone</del></h1>'], ['<p>no heading</p><h1>late</h1>'], ['<h1>   </h1>'], ['<h1>unclosed'], ['']]),
-      content_with_renamed_heading: run(contentWithRenamedHeading, [['<h1>Old</h1><p>x</p>', 'New & <Better>'], ['<h1>Same</h1>', 'Same'], ['<p>none</p>', 'T'], ['<h1>Old</h1>', '   '], ['<h1><ins class="diff-addition" data-diff-id="d">Old</ins></h1>', 'New'], ['<h1>Old $& $1</h1>', 'N$&'], ['\n  <h1 id="h">Old</h1><h1>Old</h1>', 'New']])
+      reviewed_h1_text: run(reviewedH1Text, [
+        ['<h1>Plain</h1><p>x</p>'],
+        ['<h1><ins class="diff-addition" data-diff-id="a">New</ins></h1><p>x</p>'],
+        ['<h1><del class="diff-deletion" data-diff-id="b">Old</del><ins class="diff-addition" data-diff-id="c">New</ins></h1>'],
+        ['<h1><ins class="diff-addition" data-diff-id="a">Added</ins></h1><h1>The Storm</h1><p>x</p>'],
+        ['<h1>Keep <ins class="diff-addition" data-diff-id="a">more</ins>words</h1>'],
+        ['<h1>   </h1><h1>Second</h1>'],
+        ['<h1><ins class="diff-addition" data-diff-id="a">New</ins></h1><p><ins class="diff-addition" data-diff-id="b">An epigraph.</ins></p><h1>Old</h1><p>x</p>'],
+        ['<p><ins class="diff-addition" data-diff-id="a">Inserted.</ins></p><p>Kept.</p><h1>Late</h1>'],
+        ['<p><ins class="diff-addition" data-diff-id="a"><img src="data:image/png;base64,AA"></ins></p><H1>Upper</H1>'],
+        ['<h1><ins>Plain styling</ins></h1>'],
+        ['<h1><ins></ins></h1><h1>Second</h1>'],
+        ['<p><ins class="diff-addition" data-diff-id="a">Added</ins>&nbsp;</p><h1>After a spaced insert</h1>'],
+        [`<p><ins class="diff-addition" data-diff-id="i"><img src="data:image/png;base64,${'A'.repeat(6000)}"></ins></p><h1>Below a big picture</h1>`],
+        ['<p><ins>Typed underline.</ins></p><h1>Later</h1>'],
+        ['<p>none</p>'],
+        ['']
+      ]),
+      title_following_heading: run(titleFollowingHeading, [
+        ['<p>x</p>', '<h1><ins data-diff-id="p">New</ins></h1><p>x</p>', 'Old title'],
+        ['<h1><ins data-diff-id="p">New</ins></h1><p>x</p>', '<h1>New</h1><p>x</p>', 'Old title'],
+        ['<h1><ins data-diff-id="p">New</ins></h1><p><ins data-diff-id="p">Epigraph.</ins></p><h1>Old</h1>', '<h1>Old</h1>', 'Old'],
+        ['<h1><ins data-diff-id="p">New</ins></h1><p><ins data-diff-id="p">Epigraph.</ins></p><h1>Old</h1>', '<h1>New</h1><p>Epigraph.</p><h1>Old</h1>', 'Old'],
+        ['<h1>New</h1><p>x</p>', '<h1><del data-diff-id="p">Old</del><ins data-diff-id="p">New</ins></h1><p>x</p>', 'New'],
+        ['<h1>Same</h1><p>x</p>', '<h1>Same</h1><p>y</p>', 'A different title'],
+        ['<h1>Gone</h1>', '<p>no heading</p>', 'Gone'],
+        ['<h1>A</h1>', '<h1>B</h1>', 'B']
+      ]),
+      heading_under_review: run(headingUnderReview, [
+        ['<h1><ins data-diff-id="p">New</ins></h1><p>x</p>'], ['<h1><del data-diff-id="p">Old</del><ins data-diff-id="p">New</ins></h1>'], ['<h1>Plain</h1><p><ins data-diff-id="p">y</ins></p>'], ['<p>none</p>'],
+        ['<h1>Same <ins class="diff-addition" data-diff-id="a"></ins>text</h1>'], ['<h1 data-diff-id="x">Marked</h1>'], ['<h1>Text <ins>underlined</ins> <del>struck</del></h1>'],
+        ['<del class="diff-deletion" data-diff-id="r">Old</del><h1 style="text-align: center"><ins class="diff-addition" data-diff-id="r">New</ins></h1><p>x</p>'],
+        ['<del class="diff-deletion" data-diff-id="d">First paragraph, deleted.</del><p>Second paragraph.</p>'],
+        [`<p><ins class="diff-addition" data-diff-id="i"><img src="data:image/png;base64,${'A'.repeat(6000)}"></ins></p><h1>Below a big picture</h1>`]
+      ]),
+      content_with_renamed_heading: run(contentWithRenamedHeading, [['<h1>Old</h1><p>x</p>', 'New & <Better>'], ['<h1>Same</h1>', 'Same'], ['<p>none</p>', 'T'], ['<h1>Old</h1>', '   '], ['<h1><ins class="diff-addition" data-diff-id="d">Old</ins></h1>', 'New'], ['<h1>Old $& $1</h1>', 'N$&'], ['\n  <h1 id="h">Old</h1><h1>Old</h1>', 'New'], ['<h1></h1><p>body</p>', 'Filled'], ['<h1>Old</h1><p>x</p>', 'Price $& and $1 and $$']])
     }
   },
   {

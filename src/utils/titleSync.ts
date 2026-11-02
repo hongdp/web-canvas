@@ -1,24 +1,36 @@
 import { htmlToPlainText } from './convert'
 
 /**
- * Title-follows-heading, as a pure decision function.
+ * A chapter's title and its leading <h1>, as pure decision functions.
  *
- * The editor change handler keeps a chapter's title in sync with a leading
- * <h1>. The first version synced UNCONDITIONALLY — whenever the h1 text
- * differed from the title, the title was overwritten. That made renaming a
- * chapter through the header input impossible on any document that starts
- * with an h1: the very next keystroke in the body (or LLM stream write)
- * found h1 ≠ title and reverted the rename (user-reported, 2026-08-30).
+ * The rule (2026-11-01): a chapter's title IS its leading <h1>
+ * whenever the reviewed content has one; a title of its own is kept only
+ * where there is no leading <h1>.
+ * - The title follows the heading of the content that results from an edit,
+ *   read as REVIEWED (reviewedH1Text: pending additions left out, pending
+ *   deletions still read). Accept, Reject, Undo and accepting one hunk need
+ *   no cases of their own: a heading still under review is not the heading
+ *   yet, so the title follows when the change is accepted, Reject leaves the
+ *   old heading (and so the old title), and Undo follows the content back.
+ * - The title changes only when the reviewed heading itself changed in the
+ *   edit. Typing in the body never touches it, and a book whose title
+ *   differs from its heading (from before this rule; nothing is migrated)
+ *   keeps that title until its heading next changes.
+ * - Renaming (the header input, the agent's rename_chapter) rewrites the
+ *   leading <h1> (contentWithRenamedHeading). While that heading carries a
+ *   change under review (headingUnderReview) a rename is refused: resolve the
+ *   heading change first.
+ * - Two chapters may share a title.
  *
- * The rule now is DIRECTIONAL: the title follows the heading only when the
- * heading itself changed in this edit. A rename through the header input
- * leaves the h1 untouched, so old-h1 === new-h1 and the rename sticks. Edit
- * the h1 later and it wins again — both rename surfaces work.
+ * Mirrored by wc_text/title_sync.py (parity-tested).
  *
  * Perf contract (do not "simplify" back to DOM parsing): this runs on every
- * editor update. Matching is a bounded regex over the first 4KB — no
- * innerHTML, which materializes <img> elements and re-decoded hundreds of base64
- * images per keystroke on large imports (see the original fix in App.tsx).
+ * editor update. A heading is matched by bounded regexes over the first 4KB
+ * (its text is parsed, at most 2000 chars); leading blocks that are all pending
+ * addition are skipped by regex only — at most 8, however long (a picture's
+ * data URL) — never parsed as a DOM. No innerHTML, which materializes <img>
+ * elements and re-decoded hundreds of base64 images per keystroke on large
+ * imports (see the original fix in App.tsx).
  */
 const LEADING_H1 = /^\s*<h1[^>]*>([\s\S]{0,2000}?)<\/h1>/i
 
@@ -28,6 +40,85 @@ export function leadingH1Text(html: string): string | null {
   if (!match) return null
   const text = htmlToPlainText(match[1]).trim()
   return text || null
+}
+
+/**
+ * Plain text of a leading <h1> as the user has accepted it: pending diff
+ * additions (<ins>) left out, pending deletions (<del>) still read — the
+ * chapter's rejected reading.
+ *
+ * Problem: an assistant write that inserted a chapter heading arrives as
+ *   `<h1><ins>第二章 …</ins></h1>`. leadingH1Text reads that as the new
+ *   heading, so on Accept the heading looked "untouched" (same text before
+ *   and after) and the chapter list never took the new title.
+ * Fix: decide on the reviewed text. Every leading block that is all pending
+ *   addition (the inserted <h1>, an epigraph inserted with it) is skipped,
+ *   so the heading they were inserted above is read.
+ */
+const BLOCK_OPEN = /^\s*<([a-z][a-z0-9]*)\b[^>]*>/i
+const LEADING_DIFF_THEN_H1 = /^\s*(?:<(ins|del)\b[^>]*\bdata-diff-id\b[^>]*>[\s\S]{0,2000}?<\/\1>\s*)+<h1\b/i
+// Pending review markup is an <ins>/<del> carrying data-diff-id (what diffHtml
+// writes and the review banner counts); a plain <ins>/<del> pasted or typed in
+// is ordinary text styling, never a change under review.
+const INS_SPAN = /<ins\b[^>]*\bdata-diff-id\b[^>]*>[\s\S]*?<\/ins>/gi
+const DEL_SPAN = /<del\b[^>]*\bdata-diff-id\b[^>]*>([\s\S]*?)<\/del>/gi
+const PENDING_INS = /<ins\b[^>]*\bdata-diff-id\b/i
+
+/** The rejected reading of a fragment: pending additions out, pending deletions read as text. */
+const rejectedReading = (html: string) => html.replace(INS_SPAN, '').replace(DEL_SPAN, '$1')
+
+/**
+ * A block's content is all pending addition: a pending <ins> in it, and nothing
+ * left (no text, no picture) without it. Regexes only — no DOM parse — since a
+ * leading block can be long and this runs on every editor update.
+ */
+function allPending(inner: string): boolean {
+  if (!PENDING_INS.test(inner)) return false
+  const rest = rejectedReading(inner)
+  return !/<img\b/i.test(rest) && rest.replace(/<[^>]*>/g, '').replace(/&nbsp;|&#160;/gi, '').trim() === ''
+}
+
+export function reviewedH1Text(html: string): string | null {
+  let rest = html
+  for (let i = 0; i < 8; i++) {
+    const h1 = LEADING_H1.exec(rest.slice(0, 4096))
+    if (h1) {
+      const text = htmlToPlainText(rejectedReading(h1[1])).trim()
+      if (text) return text
+      if (!PENDING_INS.test(h1[1])) return null
+      rest = rest.slice(h1[0].length)
+      continue
+    }
+    // Any other leading block that is all pending addition (an epigraph or a
+    // picture inserted with the heading) is not there yet either: read past it.
+    // Bounded by a block count, not bytes: an inserted picture's data URL can
+    // be far longer than any byte window.
+    const open = BLOCK_OPEN.exec(rest.slice(0, 1024))
+    if (!open || !PENDING_INS.test(rest.slice(open[0].length, open[0].length + 256))) return null
+    const close = new RegExp(`</${open[1]}\\s*>`, 'i').exec(rest.slice(open[0].length))
+    if (!close) return null
+    const end = open[0].length + close.index
+    if (!allPending(rest.slice(open[0].length, end))) return null
+    rest = rest.slice(end + close[0].length)
+  }
+  return null
+}
+
+/**
+ * Whether the leading heading carries a change still under review (renaming
+ * waits for it): its text differs between the two readings, or the leading
+ * <h1> holds diff markup at all — the same test contentWithRenamedHeading
+ * refuses on, so a rename is never half-done (title changed, heading not).
+ */
+export function headingUnderReview(html: string): boolean {
+  // Review markup directly ahead of the heading: a heading replaced by one with
+  // other attributes leaves the old text as a bare <del> before the new <h1>.
+  // Only when an <h1> follows — a headingless chapter's deleted first paragraph
+  // is not a heading change.
+  if (LEADING_DIFF_THEN_H1.test(html.slice(0, 4096))) return true
+  const match = LEADING_H1.exec(html.slice(0, 4096))
+  if (match && /data-diff/i.test(match[0])) return true
+  return leadingH1Text(html) !== reviewedH1Text(html)
 }
 
 /**
@@ -42,11 +133,10 @@ export function titleFollowingHeading(
   nextContent: string,
   currentTitle: string | undefined
 ): string | null {
-  const nextH1 = leadingH1Text(nextContent)
-  if (!nextH1) return null                      // no heading, or it was removed: never clear a title
-  if (nextH1 === currentTitle) return null      // already in sync
-  const prevH1 = leadingH1Text(prevContent)
-  if (nextH1 === prevH1) return null            // heading untouched — the TITLE was renamed; respect it
+  const nextH1 = reviewedH1Text(nextContent)
+  if (!nextH1) return null                                 // no heading: a title is never cleared
+  if (nextH1 === currentTitle) return null                 // already in sync
+  if (nextH1 === reviewedH1Text(prevContent)) return null  // the heading did not change in this edit
   return nextH1
 }
 
@@ -73,7 +163,25 @@ export function contentWithRenamedHeading(content: string, newTitle: string): st
   if (!match) return null
   if (match[0].includes('data-diff')) return null
   if (htmlToPlainText(match[1]).trim() === title) return null
-  const start = content.indexOf(match[0])
-  const rewritten = match[0].replace(match[1], escapeHtmlText(title))
-  return content.slice(0, start) + rewritten + content.slice(start + match[0].length)
+  // Rebuilt from its parts: a string replace of the old text corrupted an empty
+  // heading (it matched at the open tag) and a title holding $& or $1.
+  const open = /<h1[^>]*>/i.exec(match[0])!
+  const rewritten = match[0].slice(0, open.index + open[0].length) + escapeHtmlText(title) + '</h1>'
+  return rewritten + content.slice(match[0].length)
+}
+
+/**
+ * The header input's commit (blur): the content its rename leads to, and
+ * whether to keep a version first — or null when nothing is to be written.
+ * Only a title that actually changed during this focus rewrites the heading:
+ * focusing and leaving must not migrate a chapter whose title differs from its
+ * <h1>. A heading that read something other than the old title is kept as a
+ * version before it is overwritten (the server's rename_chapter does the same).
+ * UI only: not part of the Python mirror.
+ */
+export function headerRenameCommit(content: string, titleAtFocus: string | null, title: string): { content: string; keepVersion: boolean } | null {
+  if (titleAtFocus === null || titleAtFocus === title) return null
+  const renamed = contentWithRenamedHeading(content, title)
+  if (renamed === null) return null
+  return { content: renamed, keepVersion: leadingH1Text(content) !== titleAtFocus }
 }

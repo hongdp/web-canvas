@@ -33,7 +33,8 @@ import {
 import { useAppStore, isEditLocked } from '../store/useAppStore'
 // TipTap extension definitions live in editorExtensions.ts so this file only
 // exports components (react-refresh/only-export-components).
-import { IndentExtension, DiffAddition, DiffDeletion, CustomImage, BlurredSelection, ParagraphsFromLineBreaks } from './editorExtensions'
+import { IndentExtension, DiffAddition, DiffDeletion, CustomImage, BlurredSelection, ParagraphsFromLineBreaks, PastedImageImport } from './editorExtensions'
+import { importPastedImages, pastedImageLanding } from '../services/pastedImages'
 
 interface EditorProps {
   content: string
@@ -117,6 +118,13 @@ export const Editor: React.FC<EditorProps> = ({
       IndentExtension,
       CustomImage,
       ParagraphsFromLineBreaks,
+      // A pasted web fragment's images are fetched by the server and kept
+      // inline (editorExtensions.ts explains why, and the one undo step).
+      PastedImageImport.configure({
+        importImages: importPastedImages,
+        documentId: documentId ?? null,
+        landing: pastedImageLanding
+      }),
     ],
     // Problem: mobile Firefox froze for seconds after edits (worst on bulk
     //   deletes) in large chapters. Native spellcheck/autocorrect re-scan

@@ -174,6 +174,18 @@
      "<p><ins>not a diff</ins> <del>either</del></p>"
     ],
     "output": "<p><ins>not a diff</ins> <del>either</del></p>"
+   },
+   {
+    "input": [
+     "<p><ins class=\"diff-addition\">pasted, no id</ins> <del class=\"diff-deletion\">kept</del></p>"
+    ],
+    "output": "<p><ins class=\"diff-addition\">pasted, no id</ins> <del class=\"diff-deletion\">kept</del></p>"
+   },
+   {
+    "input": [
+     "<p><ins class=\"diff-addition\" data-diff-id=\"d1\">real</ins><del class=\"diff-deletion\" data-diff-id=\"d2\">gone</del></p>"
+    ],
+    "output": "<p>real</p>"
    }
   ]
  }

@@ -34,6 +34,14 @@ describe('applyRunEvent', () => {
     expect(ensureRunMessages(out, run()).length).toBe(2)
   })
 
+  it('keeps the run\'s own review mode on the bubble through its steps', () => {
+    const live = new Map<string, RunLive>()
+    let out = applyRunEvent(base, { type: 'run', kind: 'started', runId: 'run-1', run: run({ reviewEdits: false }) }, live)
+    expect(out[1].agent?.run?.reviewEdits).toBe(false)
+    out = applyRunEvent(out, { type: 'run', kind: 'step', runId: 'run-1', record: { status: 'running', steps: 1, trace: [], touched: [], timeline: [] } } as never, live)
+    expect(out[1].agent?.run?.reviewEdits).toBe(false)
+  })
+
   it('shows the step in flight: chat text live, markup hidden, the progress line below', () => {
     const live = new Map<string, RunLive>()
     let out = applyRunEvent(base, { type: 'run', kind: 'started', runId: 'run-1', run: run() }, live)

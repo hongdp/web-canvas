@@ -587,7 +587,8 @@ refusal. The model is told its text is KEPT and not to send it again.
 - **The confirmation** is an `update_document` with an empty `html`:
   `new_chapter="title"` writes the kept text into a new chapter, a chapter's
   number into that chapter — under every rule a rewrite has (the seen-text
-  rule, the user-edit rule, a reviewable diff). A refused confirmation keeps
+  rule, the user-edit rule, a reviewable diff — text in Direct mode,
+  agentic_chat_loop.md §0). A refused confirmation keeps
   the text.
 - A cut-off rewrite (unclosed, arguments lost) is not kept: it is not the
   text the model meant.

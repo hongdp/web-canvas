@@ -87,6 +87,48 @@ Each browser accepts the certificate once ("Advanced" → proceed), and again
 after it is regenerated. The development server uses `certs/dev-cert.pem` /
 `certs/dev-key.pem` the same way.
 
+## Pasted images and the web proxy
+
+Pasting part of a web page into a chapter has the API server fetch its
+images (docs/features/attachments_and_web.md §2f). It fetches public
+addresses only; an image server on your LAN needs its address named, in the
+API process's environment (with the systemd unit, in the service's
+`Environment=`, then restart the API — the API does not read `.env`):
+
+```bash
+PASTE_IMAGE_LAN_HOSTS=lanpics.example.lan:9100/pics/,[fd00::10]:9100
+```
+
+**A named host is open to every account.** Registration is open, so anyone
+who can sign up can have the server fetch from what you name here. Name
+only what is meant to be read, and narrow an entry with a path prefix
+(`host:port/pics/` allows only paths under `/pics/`; `/pics` is read as
+`/pics/`). The prefix is checked on the path actually sent, and a path
+with a dot segment (`..`, `%2e%2e`) or an encoded slash is refused.
+
+The server also refuses its own interface networks unless they are named:
+its own addresses, the on-link prefixes that hold them, its default
+gateway, and its global IPv6 networks widened to `PASTE_LOCAL_IPV6_PREFIX`
+(default 64: on a hosting provider a wider prefix would refuse neighbouring
+customers' sites; at home, with a delegated /56 whose other /64s are also
+your LAN, set it to 56). A tunnel's (WireGuard, Tailscale, tun/PPP) own
+address is refused, but its routes and prefix are not counted as the LAN. What the host cannot see from its own
+interfaces is not refused: in particular the router's public (WAN) address,
+which hairpin NAT may forward into the LAN — name nothing there, and if
+your router forwards ports, keep those services behind their own login.
+
+`WEB_PROXY` (e.g. `socks5://127.0.0.1:9050` for a local Tor) also carries
+the public images of a paste. The server sends the proxy the address it has
+checked, never the name alone, so the proxy cannot be steered to a private
+address by its own lookup. Only a SOCKS proxy is used for pastes, and it
+needs `pip install 'httpx[socks]'` (without it public images are refused,
+and the API logs a warning at startup). A proxy URL counts as SOCKS when it
+starts with `socks5://` or `socks5h://` (httpx has no SOCKS4). Behind
+nginx or Caddy, a paste request finishes within ~55 s, under their usual
+60 s proxy timeout. With an
+HTTP proxy, public pasted images are refused — its tunnel cannot carry the TLS name of a pinned
+address — and the API logs that at startup too.
+
 ## Logs
 
 - `api-server.log` (or wherever the unit sends it): the API's own lines —

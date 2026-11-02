@@ -24,7 +24,7 @@ from wc_text.paragraphs import (anchor_matches, apply_paragraph_edits, chapter_c
                                 rewrite_loss_note, strip_image_marker_paragraphs)
 from wc_text.text import (apply_edit_blocks, apply_edit_blocks_locally, is_blank_content, strip_blank_paragraphs,
                           strip_incomplete_end_tag, trim_incomplete_html_tail, validate_canvas_replacement)
-from wc_text.title_sync import content_with_renamed_heading, leading_h1_text
+from wc_text.title_sync import content_with_renamed_heading, heading_under_review, leading_h1_text, reviewed_h1_text, title_following_heading
 from wc_text.tool_call_stream import partial_string_argument
 
 from ..registry import Tool
@@ -111,8 +111,31 @@ def _open_for_writing(ctx: ToolContext, doc_id: str) -> None:
         ctx.document.open(doc_id)
 
 
-def _claim_new_chapter(title: str, ctx: ToolContext) -> Union[Target, str]:
+def _renamed_chapter(title: Any, ctx: ToolContext) -> Optional[Target]:
+    """The chapter a write without review renamed from this title, while no chapter has the title now."""
+    if not isinstance(title, str):
+        return None
+    doc_id = ctx.run.renamed_from.get(title_key(js_trim(title)))
     chapters = ctx.document.chapters()
+    if doc_id is None or any(title_key(c["title"]) == title_key(js_trim(title)) for c in chapters):
+        return None
+    index = next((i for i, c in enumerate(chapters) if c["id"] == doc_id), -1)
+    if index < 0:
+        return None
+    return {"id": doc_id, "title": chapters[index]["title"], "number": index + 1, "isStart": doc_id == ctx.document.start_id}
+
+
+def _claim_new_chapter(title: str, ctx: ToolContext) -> Union[Target, str]:
+    # Only a chapter this run created answers to its old title here: a new_chapter named like an EXISTING
+    # chapter's old title is a new chapter, never a write over the one its heading renamed.
+    renamed = _renamed_chapter(title, ctx)
+    if renamed is not None and renamed["id"] in ctx.run.created:
+        return renamed
+    chapters = ctx.document.chapters()
+    same = [i for i, c in enumerate(chapters) if title_key(c["title"]) == title_key(title)]
+    if len(same) > 1:
+        return (f'{len(same)} chapters are titled "{js_trim(title)}" — name the one you mean by its number instead:\n'
+                + "\n".join(f'#{i + 1} "{chapters[i]["title"]}"' for i in same))
     for index, chapter in enumerate(chapters):
         if title_key(chapter["title"]) == title_key(title):
             if chapter["id"] not in ctx.run.created and chapter.get("loaded") is not False and is_blank_content(chapter["content"]):
@@ -142,6 +165,9 @@ def resolve_target(ref: Any, ctx: ToolContext) -> Union[Target, str]:
         if index == -1:
             return "The chapter this turn started on no longer exists."
         return {"id": chapters[index]["id"], "title": chapters[index]["title"], "number": index + 1, "isStart": True}
+    renamed = _renamed_chapter(ref, ctx)
+    if renamed is not None:
+        return renamed
     resolved = resolve_chapter(ref, chapters)
     if isinstance(resolved, str):
         return resolved
@@ -230,16 +256,123 @@ def edited_meanwhile(ctx: ToolContext, target: Target) -> Dict[str, Any]:
                   f"⚠️ {cite_chapter(target)} was edited by the user meanwhile — not written", retryable=True)
 
 
+def _snapshot_once(ctx: ToolContext, target: Target, direct: bool) -> None:
+    """The version kept before the run first changes a chapter.
+
+    The start chapter is skipped while its write lands as a diff: the tab saved a
+    version when the request was sent, and Reject undoes the rest. A write that
+    lands as text has no Reject, and that tab version is stale for a queued run,
+    a steer, or a step after the user edited — so a direct
+    write snapshots the start chapter too, once per run.
+    """
+    if target["id"] in ctx.run.created or target["id"] in ctx.run.snapshotted or (target["isStart"] and not direct):
+        return
+    ctx.document.snapshot(target["id"], f'Auto-save before the assistant changed "{target["title"]}"')
+    ctx.run.snapshotted.add(target["id"])
+
+
 def commit_doc(ctx: ToolContext, target: Target, st: DocState) -> None:
-    if st.dirty and not target["isStart"] and target["id"] not in ctx.run.created and target["id"] not in ctx.run.snapshotted:
-        ctx.document.snapshot(target["id"], f'Auto-save before the assistant changed "{target["title"]}"')
-        ctx.run.snapshotted.add(target["id"])
+    if st.dirty:
+        _snapshot_once(ctx, target, applies_directly(ctx, st.original))
+    if applies_directly(ctx, st.original):
+        before = _stored_content(ctx, target["id"])
+        commit_html(ctx, target["id"], st.html if st.dirty else st.original)
+        if st.dirty:
+            _title_follows_heading(ctx, target, before, st.html)
+        return
+    if st.dirty and not ctx.run.review_edits:
+        _note_kept_for_review(ctx, target)
     commit_html(ctx, target["id"], diff_html(st.review_base, st.html) if st.dirty else st.original)
 
 
+def set_review_mode(ctx: ToolContext, review_edits: bool) -> None:
+    """Switch a paused run's review mode (a resume or an answer carrying the chat input's switch).
+
+    Problem: each chapter's working copy keeps the text from the run's first touch, so a mode
+      change mid-run would turn on→off accept the run's earlier hunks unasked on the next write
+      (its original had no markup), and off→on re-mark plain writes as rejectable.
+    Fix: every chapter the run holds is rebased on its stored text — the run's own pending hunks
+      then count as markup to keep (applies_directly), and plain writes as the reviewed base.
+    """
+    if ctx.run.review_edits == review_edits:
+        return
+    ctx.run.review_edits = review_edits
+    for doc_id in list(ctx.run.docs):
+        stored = _stored_content(ctx, doc_id)
+        known = ctx.run.known.get(doc_id)
+        # A chapter the user edited during the pause is left as the run knew it, so the next
+        # write to it is refused as edited meanwhile instead of overwriting their text.
+        if known is None or known == stored or _review_resolved(known, stored):
+            _adopt_reviewed(ctx, doc_id, stored)
+
+
+def commit_local(ctx: ToolContext, target: Target, marked: str) -> None:
+    """A selection turn's write, already marked up as a diff against the stored chapter
+    (apply_edit_blocks_locally): with review off it lands accepted, as commit_doc's writes do."""
+    # Decided on the stored chapter, not the turn's start text: after a mode change the run's
+    # earlier selection hunks are pending there, and must not be accepted unasked.
+    if applies_directly(ctx, _stored_content(ctx, target["id"])):
+        _snapshot_once(ctx, target, True)
+        before = _stored_content(ctx, target["id"])
+        written = resolve_diff_markup_in_html(marked, "accept")
+        commit_html(ctx, target["id"], written)
+        _title_follows_heading(ctx, target, before, written)
+        return
+    if not ctx.run.review_edits:
+        _note_kept_for_review(ctx, target)
+    commit_html(ctx, target["id"], marked)
+
+
+def applies_directly(ctx: ToolContext, original: str) -> bool:
+    """A write lands as text, with no diff: the writer turned review off and the chapter holds no
+    change still waiting for review.
+
+    Problem: the accepted reading a write starts from (DocState.html) has an earlier turn's pending
+      hunks already applied, so committing it as text accepted them — a pending deletion dropped,
+      a pending addition made permanent — with no Accept from the writer.
+    Fix: a chapter with pending markup keeps the diff for this write too, and the result says so.
+    """
+    return not ctx.run.review_edits and strip_diff_markup(original) == original
+
+
+def _note_kept_for_review(ctx: ToolContext, target: Target) -> None:
+    ctx.run.kept_for_review = True
+    note = (f"{cite_chapter(target)} has changes still waiting for the user's review, so this change was added to them "
+            "as a diff for review instead of being applied directly.")
+    if note not in ctx.run.notes:
+        ctx.run.notes.append(note)
+
+
+def review_phrase(ctx: ToolContext, reviewed: str, direct: str) -> str:
+    """Result wording that matches what this call did (tool descriptions stay fixed for the cache): the
+    review wording when review is on, or when any chapter it wrote was kept as a diff (applies_directly)."""
+    return reviewed if ctx.run.review_edits or ctx.run.kept_for_review else direct
+
+
+def _title_follows_heading(ctx: ToolContext, target: Target, before: str, after: str) -> None:
+    """A write applied without review that changed the chapter's leading <h1> renames the chapter:
+    the title is the reviewed leading heading (title_following_heading, the rule titleSync.ts
+    applies on the client when the change is accepted). An untouched heading never touches it."""
+    chapters = ctx.document.chapters()
+    current = next((c for c in chapters if c["id"] == target["id"]), None)
+    if current is None:
+        return
+    heading = title_following_heading(before, after, current["title"])
+    if heading is None:
+        return
+    ctx.document.rename(target["id"], heading)
+    ctx.run.renamed_from[title_key(current["title"])] = target["id"]
+    prev = ctx.run.touched.get(target["id"])
+    touch(ctx, {**target, "title": prev["titleAtRun"] if prev else current["title"]}, "renamed", 0, 0)
+    ctx.run.notes.append(f'Its first heading changed, so the chapter is now titled "{heading}" (it was "{current["title"]}").')
+
+
 def commit_html(ctx: ToolContext, doc_id: str, html: str) -> None:
+    before = _stored_content(ctx, doc_id)
     ctx.document.commit(doc_id, html)
     ctx.run.known[doc_id] = _stored_content(ctx, doc_id)
+    if heading_under_review(html) and leading_h1_text(before) != leading_h1_text(html):
+        ctx.run.heading_changed.add(doc_id)
 
 
 _RANK = {"created": 4, "rewrite": 3, "polished": 2, "selection": 1, "edits": 0, "renamed": -1}
@@ -462,7 +595,7 @@ async def _update_body(html: str, chapter: Any, arguments_lost: bool, ctx: ToolC
                 names = ", ".join(f'#{c["number"]} "{c["title"]}"' for c in similar)
                 hint = (f" Note: {names} {'has a similar title' if len(similar) == 1 else 'have similar titles'}. "
                         f"If you meant to rewrite #{similar[0]['number']} rather than add a chapter, do not write it again: call rename_chapter with chapter=\"{target['number']}\", title=\"{similar[0]['title']}\" and replace=true — "
-                        f"the text you just wrote takes #{similar[0]['number']}'s place (as a change the user reviews) and #{target['number']} is removed. If a new chapter is what you meant, ignore this.")
+                        f"the text you just wrote takes #{similar[0]['number']}'s place ({review_phrase(ctx, 'as a change the user reviews', 'applied directly')}) and #{target['number']} is removed. If a new chapter is what you meant, ignore this.")
             return result(True, f"Created a NEW chapter {cite_chapter(target)} at the end of the book and wrote it ({chars} characters). The book now has {len(chapters)} chapters.{hint}",
                           f"➕ wrote new {cite_chapter(target)} ({chars} chars)", effects=effects)
         prefix = f'A chapter titled "{target["title"]}" already existed as #{target["number"]}, so your new_chapter text rewrote it. ' if is_new_chapter_ref(chapter) else ""
@@ -531,7 +664,7 @@ async def _edit_write(args: Dict[str, Any], ctx: ToolContext, call: Dict[str, An
         current = _stored_content(ctx, target["id"])
         local = apply_edit_blocks_locally(ctx.images.preserve(current), edits)
         if len(local["failed"]) < len(edits):
-            commit_html(ctx, target["id"], ctx.images.restore(local["html"]))
+            commit_local(ctx, target, ctx.images.restore(local["html"]))
         return report(local["failed"], " beside the selection", None, local["underReview"], ctx.images.preserve(current))
 
     def body() -> Dict[str, Any]:
@@ -619,7 +752,7 @@ async def _selection_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[
     aligned = align_selection_blocks(base, ctx.images.preserve(ctx.selection.original_text()), ctx.images.preserve(restored))
     placed = apply_edit_blocks_locally(base, [aligned]) if aligned else None
     if placed and not placed["failed"]:
-        commit_html(ctx, target["id"], ctx.images.restore(placed["html"]))
+        commit_local(ctx, target, ctx.images.restore(placed["html"]))
         ctx.run.selection_applied = True
         touch(ctx, target, "selection", 1, 0)
         return result(True, "The selection was rewritten.", "✏️ rewrote the selection")
@@ -875,7 +1008,7 @@ async def _replace_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[st
         commit_doc(ctx, p["target"], st)
         touch(ctx, p["target"], "edits", p["count"], 0)
     not_searched = len(skipped) + len(problems)
-    return result(True, f"Replaced {total} occurrence(s) in {len(planned)} chapter(s), each a change the user reviews:\n{report}" + (f"\n{notes}" if notes else ""),
+    return result(True, f"Replaced {total} occurrence(s) in {len(planned)} chapter(s), {review_phrase(ctx, 'each a change the user reviews', 'applied directly')}:\n{report}" + (f"\n{notes}" if notes else ""),
                   f"🔁 replaced {label}: {total} in {len(planned)} chapter{'' if len(planned) == 1 else 's'}" + (f" ({not_searched} not searched)" if not_searched else ""))
 
 
@@ -907,24 +1040,43 @@ def _rename_parse(raw: Optional[Dict[str, Any]]) -> Union[Dict[str, Any], str]:
 
 
 def _rename_heading(ctx: ToolContext, target: Target, title: str) -> bool:
-    """A leading <h1> that read the old title follows the rename (renameHeading in documentWrites.ts)."""
+    """The chapter's leading <h1> takes the new title: the title IS that heading (titleSync.ts).
+    The caller has refused a rename while the heading is under review (heading_under_review)."""
     if user_edited(ctx, target["id"]):
         return False
     stored = _stored_content(ctx, target["id"])
-    if leading_h1_text(stored) != js_trim(target["title"]):
-        return False
+    if heading_under_review(stored):
+        # Only this run's own pending heading gets here (_heading_is_runs_own): it is rewritten in the
+        # run's working copy and stays part of the one change the user reviews.
+        st = doc_state(ctx, target)
+        rewritten = content_with_renamed_heading(st.html, title)
+        if rewritten is None:
+            return False
+        st.html = rewritten
+        st.dirty = True
+        commit_doc(ctx, target, st)
+        return True
     renamed = content_with_renamed_heading(stored, title)
     if renamed is None:
         return False
+    # The heading read something other than the old title: rewriting it loses that text, so keep a version.
+    if leading_h1_text(stored) != js_trim(target["title"]):
+        _snapshot_once(ctx, target, True)
     st = ctx.run.docs.get(target["id"])
     if st:
         def follow(html: str) -> str:
             return content_with_renamed_heading(html, title) or html
         st.original, st.base, st.review_base, st.html = follow(st.original), follow(st.base), follow(st.review_base), follow(st.html)
-        commit_html(ctx, target["id"], diff_html(st.review_base, st.html) if st.dirty else st.original)
+        commit_html(ctx, target["id"], (st.html if applies_directly(ctx, st.original) else diff_html(st.review_base, st.html)) if st.dirty else st.original)
     else:
         commit_html(ctx, target["id"], renamed)
     return True
+
+
+def _heading_is_runs_own(ctx: ToolContext, doc_id: str) -> bool:
+    """The pending change on a chapter's heading is this run's own (a chapter it created, or a heading it
+    wrote): recorded when committed (RunState.heading_changed), so a rebase or a restart keeps it."""
+    return doc_id in ctx.run.heading_changed
 
 
 async def _rename_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str, Any]) -> Dict[str, Any]:
@@ -935,29 +1087,65 @@ async def _rename_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str
         return result(False, f"rename_chapter only renames a chapter that exists, and nothing was renamed. {source}\nTo add a new chapter titled \"{title}\", write it: {write}.",
                       f"⚠️ rename: {source.splitlines()[0]}", retryable=True)
     chapters = ctx.document.chapters()
-    holder_index = next((i for i, c in enumerate(chapters) if c["id"] != source["id"] and title_key(c["title"]) == title_key(title)), -1)
+    holders = [i for i, c in enumerate(chapters) if c["id"] != source["id"] and title_key(c["title"]) == title_key(title)]
+    holder_index = holders[0] if holders else -1
+    if replace and len(holders) > 1:
+        return result(False, f'{len(holders)} other chapters are titled "{title}", so it is not clear which one {cite_chapter(source)} should replace; nothing changed. '
+                             "Rename that one first so its title is unique, then call again.",
+                      f"⚠️ rename of {cite_chapter(source)} refused — the title is ambiguous", retryable=True)
 
-    if holder_index == -1:
-        if source["title"] == title:
-            return result(True, f"{cite_chapter(source)} already has that title.", f"✏️ {cite_chapter(source)} already so titled")
+    if holder_index == -1 or not replace:
+        # Titles may repeat (titleSync.ts: a title IS the leading heading), so a title another chapter
+        # has is no refusal; replace=true is the one way to make this chapter take that one's place.
         if not source["isStart"]:
             await ctx.document.ensure_loaded([source["id"]])
-        ctx.document.rename(source["id"], title)
-        touch(ctx, {**source, "title": title}, "renamed", 0, 0)
+        if user_edited(ctx, source["id"]):
+            return edited_meanwhile(ctx, source)
+        pending = heading_under_review(_stored_content(ctx, source["id"]))
+        if pending and not _heading_is_runs_own(ctx, source["id"]):
+            return result(False, f"{cite_chapter(source)} was not renamed: its first heading has a change still waiting for the user's review, "
+                                 "and a chapter's title is that heading. Ask the user to accept or reject the heading change first, or rename it after.",
+                          f"⚠️ rename of {cite_chapter(source)} refused — its heading is under review", retryable=False)
+        if pending and source["id"] not in ctx.run.created:
+            # The run's own heading change, still under review: rewrite it there and leave the title. Accept
+            # makes the title follow (titleFollowingHeading); Reject keeps the old heading and the old title.
+            accepted = resolve_diff_markup_in_html(_stored_content(ctx, source["id"]), "accept")
+            if reviewed_h1_text(accepted) == js_trim(title):
+                return result(True, f"The first heading of {cite_chapter(source)} — your change, still waiting for the user's review — already reads \"{title}\". "
+                                    "The title follows it when the user accepts the change.",
+                              f'🏷 {cite_chapter(source)}: pending heading already "{title}"')
+            if source["isStart"] and ctx.run.selection_attempted:
+                # The working copy of a selection turn's chapter is rebuilt from the turn's start: rewriting
+                # its heading there would re-diff away the selection rewrite's hunks.
+                return result(False, f"{cite_chapter(source)} has a selection rewrite in this turn and its heading change is still under review, "
+                                     "so it was not renamed. Ask the user to accept or reject the changes first.",
+                              f"⚠️ rename of {cite_chapter(source)} refused — selection rewrite under review", retryable=False)
+            heading_moved = _rename_heading(ctx, source, title)
+            touch(ctx, source, "edits", 1 if heading_moved else 0, 0)
+            return result(heading_moved,
+                          f"The first heading of {cite_chapter(source)} — your change, still waiting for the user's review — now reads \"{title}\". "
+                          "The title follows it when the user accepts the change." if heading_moved else
+                          f"{cite_chapter(source)} was not renamed: its pending heading could not be rewritten.",
+                          f'🏷 {cite_chapter(source)}: pending heading → "{title}"' if heading_moved else f"⚠️ rename of {cite_chapter(source)} not applied",
+                          retryable=False if heading_moved else True)
+        if source["title"] != title:
+            ctx.document.rename(source["id"], title)
+            touch(ctx, {**source, "title": title}, "renamed", 0, 0)
         heading_moved = _rename_heading(ctx, source, title)
-        heading = leading_h1_text(_stored_content(ctx, source["id"]))
-        note = (" Its first heading, which read the old title, now reads the new one." if heading_moved
-                else f' Its first heading still reads "{heading}"; change it with an edit if it should match.' if heading and heading != title else "")
-        return result(True, f'Renamed #{source["number"]} from "{source["title"]}" to "{title}".{note}',
+        note = " Its first heading now reads the new title too." if heading_moved else ""
+        shared = ""
+        if holder_index != -1:
+            other = chapters[holder_index]
+            shared = (f' #{holder_index + 1} "{other["title"]}" has the same title.'
+                      + (f" If {cite_chapter(source)} was meant as a rewrite of it, call rename_chapter again with replace=true: its text takes "
+                         f"#{holder_index + 1}'s place and {cite_chapter(source)} is removed." if source["id"] in ctx.run.created else ""))
+        if source["title"] == title:
+            return result(True, f"{cite_chapter(source)} already has that title.{note}{shared}", f"✏️ {cite_chapter(source)} already so titled")
+        return result(True, f'Renamed #{source["number"]} from "{source["title"]}" to "{title}".{note}{shared}',
                       f'🏷 renamed #{source["number"]} "{source["title"]}" → "{title}"')
 
     holder = {**chapters[holder_index], "number": holder_index + 1}
     holder_target: Target = {"id": holder["id"], "title": holder["title"], "number": holder["number"], "isStart": holder["id"] == ctx.document.start_id}
-    if not replace:
-        hint = (f"If {cite_chapter(source)} was meant as a rewrite of #{holder['number']}, call rename_chapter again with replace=true: its text takes #{holder['number']}'s place and {cite_chapter(source)} is removed."
-                if source["id"] in ctx.run.created else "Choose another title.")
-        return result(False, f'#{holder["number"]} "{holder["title"]}" already has that title, and two chapters must not share one. {hint}',
-                      f"⚠️ rename of {cite_chapter(source)} refused — the title is taken by #{holder['number']}", retryable=True)
 
     def refuse(content: str, why: str) -> Dict[str, Any]:
         return result(False, content, f"⚠️ {cite_chapter(source)} did not replace #{holder['number']} — {why}", retryable=False)
@@ -995,7 +1183,7 @@ async def _rename_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str
     holder_now = next((i for i, c in enumerate(ctx.document.chapters()) if c["id"] == holder["id"]), -1) + 1
     after = len(chapters) - source["number"]
     return result(True,
-                  f'#{holder_now} "{holder["title"]}" now has the text of {cite_chapter(source)} ({chapter_chars(st.html)} characters), as a change the user reviews; {cite_chapter(source)} was removed.'
+                  f'#{holder_now} "{holder["title"]}" now has the text of {cite_chapter(source)} ({chapter_chars(st.html)} characters), {review_phrase(ctx, "as a change the user reviews", "applied directly")}; {cite_chapter(source)} was removed.'
                   + (f" The {after} chapter(s) after #{source['number']} moved up by one." if after > 0 else ""),
                   f'🔀 #{source["number"]} "{source["title"]}" → replaced #{holder_now} "{holder["title"]}"')
 

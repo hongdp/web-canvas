@@ -28,6 +28,8 @@ export interface ServerRunSummary {
   record: AgentTurnRecord
   pause?: AgentTurnRecord['run'] extends infer R ? (R extends { pause?: infer P } ? P : never) : never
   error?: string | null
+  /** The run's own review mode (its request's reviewEdits). */
+  reviewEdits?: boolean
 }
 
 export interface ServerRunResult {
@@ -63,6 +65,8 @@ export interface ServerRunRequest {
   clientId?: string
   /** The Polish button's run: this chapter through the polish model, no agent loop. */
   polish?: { documentId: string; language: 'zh' | 'en' }
+  /** false: the run's writes land as text, with no diff to accept (the chat input's switch). Default true. */
+  reviewEdits?: boolean
 }
 
 /** One `run.*` event as the book's event stream carries it. */
@@ -124,12 +128,18 @@ export async function getServerRun(bookId: string, runId: string, fetchFn: typeo
 
 export type ServerRunAction = 'stop' | 'resume' | 'start' | 'remove'
 
-/** Stop (pauses the queue), resume a paused run, start a queued one now, or remove a queued/paused one. */
-export async function serverRunAction(bookId: string, runId: string, action: ServerRunAction, fetchFn: typeof fetch = fetch): Promise<void> {
+/**
+ * Stop (pauses the queue), resume a paused run, start a queued one now, or remove a queued/paused one.
+ * A resume carries the review switch's current value: the run continues in that mode.
+ */
+export async function serverRunAction(bookId: string, runId: string, action: ServerRunAction, fetchFn: typeof fetch = fetch, reviewEdits?: boolean): Promise<void> {
   const base = `/api/books/${encodeURIComponent(bookId)}/runs/${encodeURIComponent(runId)}`
   const res = action === 'remove'
     ? await fetchFn(base, { method: 'DELETE', headers: headers() })
-    : await fetchFn(`${base}/${action}`, { method: 'POST', headers: headers() })
+    : await fetchFn(`${base}/${action}`, {
+      method: 'POST', headers: headers(),
+      ...(action === 'resume' && reviewEdits !== undefined ? { body: JSON.stringify({ reviewEdits }) } : {})
+    })
   await expectOk(res, `Run ${action}`)
 }
 
@@ -144,11 +154,13 @@ export async function steerServerRun(bookId: string, runId: string, text: string
 /**
  * The user's answer to a run paused on a question; the run continues with it.
  * `confirm` is set only by the Delete button of a delete_chapter question: the
- * server deletes the chapter before the run goes on.
+ * server deletes the chapter before the run goes on. `reviewEdits` is the review
+ * switch's current value: the run continues in that mode.
  */
-export async function answerServerRun(bookId: string, runId: string, answer: string, confirm = false, fetchFn: typeof fetch = fetch): Promise<void> {
+export async function answerServerRun(bookId: string, runId: string, answer: string, confirm = false, fetchFn: typeof fetch = fetch, reviewEdits?: boolean): Promise<void> {
   const res = await fetchFn(`/api/books/${encodeURIComponent(bookId)}/runs/${encodeURIComponent(runId)}/answer`, {
-    method: 'POST', headers: headers(), body: JSON.stringify(confirm ? { answer, confirm: true } : { answer })
+    method: 'POST', headers: headers(),
+    body: JSON.stringify({ answer, ...(confirm ? { confirm: true } : {}), ...(reviewEdits !== undefined ? { reviewEdits } : {}) })
   })
   await expectOk(res, 'Answering the run')
 }

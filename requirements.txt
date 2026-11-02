@@ -6,7 +6,8 @@ httpx>=0.27
 cryptography>=42
 # Reading web pages (server_web).
 beautifulsoup4>=4.12
-# Shrinks the images web_images brings into a chapter (without it: ffmpeg, else raw under 1.5 MB).
+# Required to shrink every fetched image: web_images, view_images and pasted images (without it
+# they are refused; nothing else decodes an image).
 Pillow>=10
 
 # Optional — the model's web_search / web_read tools run a headless browser:

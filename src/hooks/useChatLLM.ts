@@ -1,4 +1,5 @@
 import { useState, useRef, useCallback, useEffect } from 'react'
+import { titleFollowingHeading } from '../utils/titleSync'
 import { Editor } from '@tiptap/react'
 import { useAppStore } from '../store/useAppStore'
 import { findJobsForBubbles } from '../services/remoteGeneration'
@@ -406,6 +407,7 @@ export function useChatLLM({
         polishPrompt: s.polishPrompt,
         contextWindowTokens: s.discoveredContextWindows[cfg.model],
         clientId: CLIENT_ID,
+        reviewEdits: s.reviewEdits,
         ...(opts.polish ? { polish: opts.polish } : {})
       })
       const latest = useAppStore.getState()
@@ -636,7 +638,7 @@ export function useChatLLM({
     const s = useAppStore.getState()
     if (!s.activeBookId) return
     try {
-      await answerServerRun(s.activeBookId, runId, answer, confirm)
+      await answerServerRun(s.activeBookId, runId, answer, confirm, fetch, s.reviewEdits)
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e))
     }
@@ -668,7 +670,7 @@ export function useChatLLM({
     const s = useAppStore.getState()
     if (!s.activeBookId) return
     try {
-      await serverRunAction(s.activeBookId, runId, action)
+      await serverRunAction(s.activeBookId, runId, action, fetch, s.reviewEdits)
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e))
     }
@@ -836,7 +838,12 @@ export function useChatLLM({
       return
     }
     const draft = keepCanvasPreview(previewBaseRef.current ?? server.original)
-    if (draft !== null) s.updateActiveDocument({ content: draft })
+    if (draft !== null) {
+      // The kept draft is the chapter's text now: its leading heading names it (utils/titleSync).
+      const open = s.documents.find(d => d.id === s.activeDocumentId)
+      const title = open ? titleFollowingHeading(open.content, draft, open.title) : null
+      s.updateActiveDocument(title === null ? { content: draft } : { content: draft, title })
+    }
     const live = serverLiveRef.current.get(server.id)
     if (live) live.keptDraft = draft !== null || selectionPreviewedRef.current
     if (s.activeBookId) void serverRunAction(s.activeBookId, server.id, 'stop').catch(e => setErrorMsg(e instanceof Error ? e.message : String(e)))

@@ -98,7 +98,7 @@ beforeEach(() => {
   }))
   savedProvider = useAppStore.getState().activeProvider
   const s = useAppStore.getState()
-  useAppStore.setState({
+  useAppStore.setState({ reviewEdits: true,
     user: { username: 'alice' }, activeBookId: 'book-1', csrfToken: 'tok',
     documents: [doc('doc-1', '第一章', '<p>原文。</p>'), doc('doc-2', '第二章', '<p>二。</p>')],
     activeDocumentId: 'doc-1',
@@ -164,6 +164,33 @@ describe('a turn', () => {
     // The server snapshots and writes; the tab only renders the run.
     expect(useAppStore.getState().versions).toEqual([])
     expect(bubble().agent?.run).toEqual({ id: 'run-1', status: 'running' })
+    h.unmount()
+  })
+
+  it('sends the review switch with every run: on by default, off when the writer turned it off', async () => {
+    const h = renderChatHook(stubEditor('<p>原文。</p>').editor)
+    await act(async () => { await h.current.handleSendMessage(undefined, '写第一章') })
+    await flush()
+    expect((posted[0].body as { reviewEdits?: boolean }).reviewEdits).toBe(true)
+    h.unmount()
+    posted.length = 0
+    useAppStore.setState({ isStreaming: false, reviewEdits: false })
+    const h2 = renderChatHook(stubEditor('<p>原文。</p>').editor)
+    await act(async () => { useAppStore.getState().requestPolish('doc-2') })
+    await flush()
+    expect((posted[0].body as { reviewEdits?: boolean }).reviewEdits).toBe(false)
+    h2.unmount()
+  })
+
+  it('sends the switch\'s current value with a resume and an answer', async () => {
+    const h = renderChatHook()
+    useAppStore.setState({ reviewEdits: false })
+    await act(async () => { await h.current.handleRunAction('run-7', 'resume') })
+    expect(posted.at(-1)).toEqual({ url: '/api/books/book-1/runs/run-7/resume', body: { reviewEdits: false } })
+    await act(async () => { await h.current.handleRunAnswer('run-7', 'Yes') })
+    expect(posted.at(-1)).toEqual({ url: '/api/books/book-1/runs/run-7/answer', body: { answer: 'Yes', reviewEdits: false } })
+    await act(async () => { await h.current.handleRunAction('run-7', 'start') })
+    expect(posted.at(-1)).toEqual({ url: '/api/books/book-1/runs/run-7/start', body: null })
     h.unmount()
   })
 
@@ -341,6 +368,20 @@ describe('a turn', () => {
         result: { content: '⏹️ Stopped.', record: { status: 'stopped', steps: 1, trace: [], touched: [], timeline: [] } } })
     })
     expect(bubble().content).toContain('partial draft was kept')
+    h.unmount()
+  })
+
+  it('a Stop that keeps a draft with a new heading takes it as the title', async () => {
+    const stub = stubEditor('<p>原文。</p>')
+    const h = renderChatHook(stub.editor)
+    await act(async () => { await h.current.handleSendMessage(undefined, '写') })
+    await flush()
+    act(() => { emitRunEvent({ type: 'run', kind: 'started', runId: 'run-1', run: summary({ assistantMessageId: bubble().id }) }) })
+    act(() => { emitRunEvent({ type: 'run', kind: 'preview', runId: 'run-1', documentId: 'doc-1', html: '<h1>Chapter One: Dawn</h1><p>Half</p>' }) })
+    act(() => { h.current.handleStopGeneration() })
+    const open = useAppStore.getState().documents.find(d => d.id === 'doc-1')
+    expect(open?.content).toBe('<h1>Chapter One: Dawn</h1><p>Half</p>')
+    expect(open?.title).toBe('Chapter One: Dawn')
     h.unmount()
   })
 

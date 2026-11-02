@@ -2,10 +2,11 @@ import { useCallback } from 'react'
 import { Editor } from '@tiptap/react'
 import type { CanvasDocument, DocumentWriteOptions } from '../store/useAppStore'
 import { collectDiffRanges, resolveDiffMarkupInHtml, type DiffAction } from '../utils/diffResolution'
+import { titleFollowingHeading } from '../utils/titleSync'
 
 export function useDiffHandlers(
   activeEditor: Editor | null,
-  activeDoc: Pick<CanvasDocument, 'content'>,
+  activeDoc: Pick<CanvasDocument, 'content' | 'title'>,
   updateActiveDocument: (updates: Partial<CanvasDocument>, options?: DocumentWriteOptions) => void,
   triggerUnsaved: () => void
 ) {
@@ -29,11 +30,15 @@ export function useDiffHandlers(
         view.dispatch(tr)
         updateActiveDocument({ content: activeEditor.getHTML() }, userAction)
       } else {
-        updateActiveDocument({ content: resolveDiffMarkupInHtml(activeDoc.content, action) }, userAction)
+        // No editor, so no onChange: an accepted heading takes the title here
+        // (store/editorChange does it for the editor path).
+        const content = resolveDiffMarkupInHtml(activeDoc.content, action)
+        const title = titleFollowingHeading(activeDoc.content, content, activeDoc.title)
+        updateActiveDocument(title === null ? { content } : { content, title }, userAction)
       }
       triggerUnsaved()
     },
-    [activeEditor, activeDoc.content, updateActiveDocument, triggerUnsaved]
+    [activeEditor, activeDoc.content, activeDoc.title, updateActiveDocument, triggerUnsaved]
   )
 
   // Accept all additions and finalize all deletions in active document

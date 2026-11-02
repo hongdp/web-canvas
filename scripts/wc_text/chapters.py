@@ -42,9 +42,13 @@ def resolve_chapter(ref: Any, chapters: List[Dict[str, Any]]) -> Union[Dict[str,
         return "No chapter was named. Pass its number from the CHAPTER INDEX or its exact title."
 
     wanted = js_trim(ref).lower()
-    for i, c in enumerate(chapters):
-        if js_trim(c["title"]).lower() == wanted:
-            return at(i)
+    exact = [i for i, c in enumerate(chapters) if js_trim(c["title"]).lower() == wanted]
+    if len(exact) == 1:
+        return at(exact[0])
+    if len(exact) > 1:
+        # Titles may repeat (a title IS the chapter's heading): never pick one of them silently.
+        return (f'"{ref}" matches {len(exact)} chapters — pass a number instead:\n'
+                + "\n".join(f'#{i + 1} "{chapters[i]["title"]}"' for i in exact[:MAX_LISTED]))
     partial = [(c, i) for i, c in enumerate(chapters) if wanted in c["title"].lower()]
     if len(partial) == 1:
         return at(partial[0][1])

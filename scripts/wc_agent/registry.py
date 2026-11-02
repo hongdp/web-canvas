@@ -42,9 +42,15 @@ class Tool:
         if isinstance(parsed, str):
             return result(False, f"{self.name} was not run: {parsed}", f"⚠️ {self.name}: {parsed}",
                           effects={"producedNothing": True} if self.kind == "write" else None)
+        ctx.run.notes.clear()
+        ctx.run.kept_for_review = False
         out = self._execute(parsed, ctx, call)
         if inspect.isawaitable(out):
             out = await out
+        if ctx.run.notes and isinstance(out, dict) and isinstance(out.get("content"), str):
+            out = {**out, "content": out["content"] + "\n" + "\n".join(ctx.run.notes)}
+        ctx.run.notes.clear()
+        ctx.run.kept_for_review = False
         return out
 
 

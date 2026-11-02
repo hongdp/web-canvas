@@ -3,6 +3,7 @@ import type { PolishPrompt } from '../../types/llm'
 import type { LLMProvider, ImageGenConfig, ProviderConfig, SystemPromptTemplate } from '../../types/llm'
 import type { AppState } from '../types'
 import { localStorage } from '../persistence'
+import { runInFlight } from '../../utils/runInFlight'
 import {
   getCookie,
   setCookie,
@@ -14,6 +15,7 @@ import {
   loadSavedTheme,
   loadSavedLanguage,
   loadSavedDebugMode,
+  loadSavedReviewEditsDefault,
   loadSavedPolishPrompt,
   savePolishPrompt,
   loadSavedImageGenConfig,
@@ -48,6 +50,23 @@ export interface SettingsSlice {
   setDiscoveredContextWindows: (windows: Record<string, number>) => void
   debugMode: boolean
   setDebugMode: (enabled: boolean) => void
+
+  /**
+   * Whether the assistant's writes arrive as a diff to accept (on) or land
+   * as text at once (off). The Settings option is the default, kept in
+   * localStorage; the chat input's switch changes this tab's value, which
+   * each send passes as the run's `reviewEdits`.
+   */
+  reviewEditsDefault: boolean
+  setReviewEditsDefault: (enabled: boolean) => void
+  reviewEdits: boolean
+  setReviewEdits: (enabled: boolean) => void
+  /**
+   * A new default chosen while a run held the switch: applied to `reviewEdits`
+   * at the next idle point (applyDeferredReviewEdits), never mid-run.
+   */
+  reviewEditsDeferred: boolean | null
+  applyDeferredReviewEdits: () => void
 
   /** The polish pass's prompt (D9), user-editable; persisted locally. */
   polishPrompt: PolishPrompt
@@ -124,6 +143,22 @@ export const createSettingsSlice: StateCreator<AppState, [], [], SettingsSlice> 
       localStorage.setItem('web_canvas_debug_mode', String(enabled))
       setCookie('__Secure-web_canvas_debug_mode', String(enabled))
       set({ debugMode: enabled })
+    },
+
+    reviewEditsDefault: loadSavedReviewEditsDefault(),
+    setReviewEditsDefault: (enabled) => {
+      localStorage.setItem('web_canvas_review_edits_default', String(enabled))
+      set(state => runInFlight(state.messages, state.isStreaming)
+        ? { reviewEditsDefault: enabled, reviewEditsDeferred: enabled }
+        : { reviewEditsDefault: enabled, reviewEdits: enabled, reviewEditsDeferred: null })
+    },
+    reviewEdits: loadSavedReviewEditsDefault(),
+    setReviewEdits: (enabled) => set({ reviewEdits: enabled, reviewEditsDeferred: null }),
+    reviewEditsDeferred: null,
+    applyDeferredReviewEdits: () => {
+      set(state => state.reviewEditsDeferred === null || runInFlight(state.messages, state.isStreaming)
+        ? {}
+        : { reviewEdits: state.reviewEditsDeferred, reviewEditsDeferred: null })
     },
 
     polishPrompt: loadSavedPolishPrompt(),

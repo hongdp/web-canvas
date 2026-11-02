@@ -30,7 +30,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
     activeSystemPromptId,
     setActiveSystemPromptId,
     debugMode,
-    setDebugMode
+    setDebugMode,
+    reviewEditsDefault,
+    setReviewEditsDefault
   } = useAppStore()
 
   const { t } = useTranslation()
@@ -426,6 +428,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                 />
                 <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: '0.35rem 0 0' }}>
                   {t.settings.runTokenBudgetHint}
+                </p>
+              </div>
+
+              {/* The default of the chat input's review switch */}
+              <div style={{ marginTop: '0.25rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <input
+                    id="review-edits-default-checkbox"
+                    type="checkbox"
+                    checked={reviewEditsDefault}
+                    onChange={(e) => setReviewEditsDefault(e.target.checked)}
+                    style={{ width: '16px', height: '16px', accentColor: 'var(--accent)', cursor: 'pointer' }}
+                  />
+                  <label
+                    htmlFor="review-edits-default-checkbox"
+                    style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)', cursor: 'pointer', userSelect: 'none' }}
+                  >
+                    {t.settings.reviewEditsDefault}
+                  </label>
+                </div>
+                <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: '0.35rem 0 0' }}>
+                  {t.settings.reviewEditsDefaultHint}
                 </p>
               </div>
 

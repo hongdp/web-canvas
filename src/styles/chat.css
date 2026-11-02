@@ -98,6 +98,55 @@
   box-shadow: 0 0 0 2px var(--accent-glow);
 }
 
+/* The chat input's review switch: diff review (quiet) or direct apply (marked). */
+.review-edits-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.4rem 0.5rem;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+.review-edits-toggle[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.review-edits-busy-note {
+  margin: 0 0 0.35rem;
+  padding: 0.35rem 0.6rem;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  background-color: var(--bg-tertiary);
+}
+
+.review-edits-toggle.direct {
+  color: var(--text-primary);
+  background-color: var(--bg-tertiary);
+  box-shadow: inset 0 0 0 1px var(--border-color);
+}
+
+.chat-input-field {
+  min-width: 3rem;
+}
+
+/* A narrow chat panel (desktop split, tablet-square, phone) keeps room to type:
+   the review switch shows its icon only. */
+.chat-input-wrapper {
+  container-type: inline-size;
+}
+
+@container (max-width: 30rem) {
+  .review-edits-label {
+    display: none;
+  }
+}
+
 .chat-textarea {
   flex: 1;
   border: none;
@@ -149,6 +198,13 @@
   padding: 0.25rem 0.5rem;
   border-radius: 4px;
   transition: background-color var(--transition-fast);
+}
+
+.title-rename-refused {
+  margin-left: 0.5rem;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  white-space: normal;
 }
 
 .canvas-title-input:hover {

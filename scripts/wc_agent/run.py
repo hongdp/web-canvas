@@ -574,6 +574,7 @@ class AgentRun:
                 "selectionAttempted": run.selection_attempted, "selectionApplied": run.selection_applied,
                 "plan": list(run.plan), "question": run.question, "textSeen": dict(run.text_seen), "attachmentChars": run.attachment_chars,
                 "rewriteLossWarned": sorted(run.rewrite_loss_warned), "userUrls": list(run.user_urls), "webSaved": sorted(run.web_saved),
+                "renamedFrom": dict(run.renamed_from), "headingChanged": sorted(run.heading_changed),
             },
             "planNudges": self.plan_nudges, "longReasoningDue": self.long_reasoning_due,
             "htmlReadPending": self.html_read_pending, "htmlReadNudged": self.html_read_nudged, "planBaseline": run.plan_baseline,
@@ -612,6 +613,8 @@ class AgentRun:
         run.text_seen = dict(snap["run"].get("textSeen") or {})
         run.user_urls = list(snap["run"].get("userUrls") or [])
         run.web_saved = set(snap["run"].get("webSaved") or [])
+        run.renamed_from = dict(snap["run"].get("renamedFrom") or {})
+        run.heading_changed = set(snap["run"].get("headingChanged") or [])
         run.rewrite_loss_warned = set(snap["run"].get("rewriteLossWarned") or [])
         run.attachment_chars = int(snap["run"].get("attachmentChars") or 0)
         self.plan_nudges = int(snap.get("planNudges") or 0)

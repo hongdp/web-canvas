@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { chatRows, splitTimeline } from '../chatRows'
+import { chatRows, splitTimeline, runInFlight, runningReviewMode } from '../chatRows'
 import type { ChatMessage } from '../../types/chat'
 
 const user = (id: string, content: string): ChatMessage => ({ id, role: 'user', content, timestamp: 't' })
@@ -35,5 +35,32 @@ describe('chatRows', () => {
     const { parts, steers } = splitTimeline([{ type: 'steer', messageIds: [], text: 'a' }, { type: 'text', text: 'x' }, { type: 'steer', messageIds: [], text: 'b' }])
     expect(parts).toEqual([[], [{ type: 'text', text: 'x' }], []])
     expect(steers.map(s => s.text)).toEqual(['a', 'b'])
+  })
+})
+
+describe('runInFlight (holds the review switch)', () => {
+  const withRun = (status: string) => ({ agent: { run: { id: 'r', status } } }) as never
+  it('is true while streaming or while a run is running', () => {
+    expect(runInFlight([], true)).toBe(true)
+    expect(runInFlight([withRun('running')], false)).toBe(true)
+  })
+  it('is not held by a queued run left behind a Stop: it keeps the mode it was sent with', () => {
+    expect(runInFlight([withRun('queued')], false)).toBe(false)
+  })
+  it('is not held by a paused run, even one left behind under later turns', () => {
+    expect(runInFlight([withRun('paused')], false)).toBe(false)
+    expect(runInFlight([withRun('paused'), withRun('done')], false)).toBe(false)
+  })
+  it('is false once every run has ended', () => {
+    expect(runInFlight([withRun('done'), withRun('stopped'), {} as never], false)).toBe(false)
+  })
+})
+
+describe('runningReviewMode (what a held switch shows)', () => {
+  it('is the running run\'s own mode, as the server reported it', () => {
+    const run = (status: string, reviewEdits?: boolean) => ({ agent: { run: { id: 'r', status, reviewEdits } } }) as never
+    expect(runningReviewMode([run('done', true), run('running', false)])).toBe(false)
+    expect(runningReviewMode([run('queued', false)])).toBeUndefined()
+    expect(runningReviewMode([run('running')])).toBeUndefined()
   })
 })

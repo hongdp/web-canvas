@@ -23,6 +23,16 @@ experience of the document over the chat experience.
   context menus.
 - **Never destructive**: Every LLM edit must be reviewable (diff view) and
   reversible (undo stack / version history). The user always has the final say.
+  The one exception is the writer's own choice: with the chat input's switch on
+  "Direct" (`reviewEdits: false`; Settings holds the default, which is review on), a run's writes land as
+  text with no diff. They stay reversible — the version snapshot before the
+  change is still taken — and a chapter that already holds changes waiting for
+  review keeps its new ones as a diff too, so nothing pending is accepted
+  without the writer.
+- **A chapter's title is its first heading**: with a leading `<h1>`, the
+  title follows that heading as reviewed — on Accept, not while pending, back
+  on Undo; renaming rewrites the heading, and waits while the heading has a
+  change under review. A title of its own exists only without a heading.
 
 ### 1.3 Progressive Disclosure
 - New users see a clean chat + canvas split. Advanced features (version history,
@@ -251,7 +261,7 @@ For smaller inline fixes, a one-liner comment explaining "why" (not "what") is s
 Before merging any feature:
 - [ ] Does it follow the design principles above?
 - [ ] Is the document editing experience still smooth?
-- [ ] Are LLM edits reviewable and reversible?
+- [ ] Are LLM edits reviewable and reversible? (With review switched off: still reversible from version history, and pending diffs never accepted silently?)
 - [ ] Does it work in both light and dark mode?
 - [ ] Have unit tests been added for the new functionalities?
 - [ ] Are there no regressions in existing tests (Unit/E2E)?

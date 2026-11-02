@@ -131,6 +131,19 @@ describe('restoreVersion', () => {
     expect(calls.some(c => c.method === 'GET')).toBe(false)
   })
 
+  it('takes the restored heading as the title, and keeps the title without one', async () => {
+    useAppStore.setState({
+      versions: [
+        { id: 'ver-1', documentId: 'doc-1', bookId: 'book-1', timestamp: '2026-08-16T00:00:00Z', title: 'local', content: '<h1>An Older Name</h1><p>older draft</p>' },
+        { id: 'ver-2', documentId: 'doc-1', bookId: 'book-1', timestamp: '2026-08-17T00:00:00Z', title: 'local', content: '<p>no heading</p>' }
+      ]
+    })
+    await useAppStore.getState().restoreVersion('ver-1')
+    expect(useAppStore.getState().documents[0].title).toBe('An Older Name')
+    await useAppStore.getState().restoreVersion('ver-2')
+    expect(useAppStore.getState().documents[0].title).toBe('An Older Name')
+  })
+
   it('snapshots what it replaces, and syncs that too', async () => {
     useAppStore.setState({
       versions: [{ id: 'ver-1', documentId: 'doc-1', bookId: 'book-1', timestamp: '2026-08-16T00:00:00Z', title: 'older', content: '<p>older draft</p>' }]

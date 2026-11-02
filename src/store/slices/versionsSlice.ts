@@ -5,6 +5,7 @@ import { safeIndexedDBSet, saveDocumentsToIndexedDB } from '../persistence'
 // Benign import cycle (see documentsSlice): useAppStore is only touched inside
 // action bodies, which run long after both modules finish evaluating.
 import { useAppStore } from '../useAppStore'
+import { reviewedH1Text } from '../../utils/titleSync'
 
 /**
  * Version history — the safety net behind every LLM edit.
@@ -149,9 +150,11 @@ export const createVersionsSlice: StateCreator<AppState, [], [], VersionsSlice> 
     }
 
     const restoredContent = content
+    // A chapter's title IS its leading <h1> (utils/titleSync): the restored text's heading names it.
+    const restoredTitle = reviewedH1Text(restoredContent)
     const updatedDocs = fresh.documents.map((d) =>
       d.id === fresh.activeDocumentId
-        ? { ...d, content: restoredContent, updatedAt: new Date().toISOString() }
+        ? { ...d, content: restoredContent, ...(restoredTitle ? { title: restoredTitle } : {}), updatedAt: new Date().toISOString() }
         : d
     )
     saveDocumentsToIndexedDB(updatedDocs, true)

@@ -75,6 +75,8 @@ export interface AgentRunLink {
   /** Queued: requests ahead of this one. */
   position?: number
   pause?: AgentRunPause
+  /** The run's own review mode, as the server reports it. */
+  reviewEdits?: boolean
 }
 
 export interface AgentTurnRecord {

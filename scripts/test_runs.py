@@ -144,6 +144,21 @@ def test_a_markup_turn_writes_the_chapter_and_the_bubble(book, monkeypatch):
     assert provider.requests[1]["messages"][: len(first)] == first
 
 
+def test_review_off_applies_the_write_as_text_and_its_heading_titles_the_chapter(book, monkeypatch):
+    provider = Scripted(["<canvas><h1>Chapter One: Dawn</h1><p>New text.</p></canvas>\n<doc_status>updated</doc_status>", "Done."])
+    monkeypatch.setattr(server_generation, "_dispatch_provider", provider)
+
+    async def main():
+        run = book.submit("alice", "book-1", request(reviewEdits=False))
+        await settle(run)
+        return run
+    run = asyncio.run(main())
+    assert run.status == "done", run.error
+    assert content_of("doc-1") == "<h1>Chapter One: Dawn</h1><p>New text.</p>"
+    titles = {d["id"]: d["title"] for d in server_documents.list_documents("alice", "book-1")}
+    assert titles["doc-1"] == "Chapter One: Dawn"
+
+
 def test_a_second_request_queues_and_sees_the_first_turn_in_its_history(book, monkeypatch):
     provider = Scripted(["<canvas><p>one</p></canvas>", "第一轮写完了。", "<doc_status>unchanged</doc_status>"])
     monkeypatch.setattr(server_generation, "_dispatch_provider", provider)
@@ -273,6 +288,52 @@ def _offered_tools(book, monkeypatch, provider, config):
         await settle(run)
     asyncio.run(main())
     return {t.get("function", t).get("name") for t in scripted.requests[0]["config"].get("tools") or []}
+
+
+def test_a_polish_run_with_review_off_writes_the_text(book, monkeypatch):
+    server_content.save_document_content("alice", "book-1", "doc-1", "<p>She opened the door.</p>")
+    provider = Scripted(["<p>She pushed the door open.</p>"])
+    monkeypatch.setattr(server_generation, "_dispatch_provider", provider)
+
+    async def main():
+        run = book.submit("alice", "book-1", {**_polish_request(), "reviewEdits": False})
+        await settle(run)
+        return run
+    run = asyncio.run(main())
+    assert run.status == "done", run.error
+    assert content_of("doc-1") == "<p>She pushed the door open.</p>"
+    assert run.snapshots, "a version snapshot before the change"
+
+
+def test_a_direct_polish_on_a_chapter_under_review_stays_a_diff_and_says_why(book, monkeypatch):
+    server_content.save_document_content("alice", "book-1", "doc-1",
+                                         '<p><ins class="diff-addition" data-diff-id="p1">She opened the door.</ins></p>')
+    provider = Scripted(["<p>She pushed the door open.</p>"])
+    monkeypatch.setattr(server_generation, "_dispatch_provider", provider)
+
+    async def main():
+        run = book.submit("alice", "book-1", {**_polish_request("en"), "reviewEdits": False})
+        await settle(run)
+        return run
+    run = asyncio.run(main())
+    assert run.status == "done", run.error
+    assert "data-diff" in content_of("doc-1")
+    assert "still under review" in (run.record["suffix"] or "")
+
+
+def test_a_direct_polish_on_a_clean_chapter_says_nothing_about_review(book, monkeypatch):
+    server_content.save_document_content("alice", "book-1", "doc-1", "<h1>Chapter 1</h1><p>She opened the door.</p>")
+    provider = Scripted(["<p>She pushed the door open.</p>"])
+    monkeypatch.setattr(server_generation, "_dispatch_provider", provider)
+
+    async def main():
+        run = book.submit("alice", "book-1", {**_polish_request("en"), "reviewEdits": False})
+        await settle(run)
+        return run
+    run = asyncio.run(main())
+    assert run.status == "done", run.error
+    assert content_of("doc-1") == "<h1>Chapter 1</h1><p>She pushed the door open.</p>"
+    assert "under review" not in (run.record["suffix"] or "")
 
 
 def test_polish_chapter_is_offered_only_with_a_polish_model_other_than_the_chat_model(book, monkeypatch):
@@ -565,6 +626,34 @@ def test_ask_user_pauses_the_run_and_the_answer_continues_it(book, monkeypatch):
     assert any(e.get("kind") == "paused" and e["pause"]["reason"] == "question" for e in events if e.get("type") == "run")
 
 
+def test_an_answer_carries_the_review_switch_into_the_paused_run(book, monkeypatch):
+    provider = Scripted([{"text": "", "calls": [("q1", "ask_user", '{"question":"Rewrite it?","options":["Yes","No"]}')]},
+                         "<canvas><p>Rewritten.</p></canvas>", "Done."], by_step=True)
+    monkeypatch.setattr(server_generation, "_dispatch_provider", provider)
+
+    async def main():
+        run = book.submit("alice", "book-1", request())  # started with review on
+        await settle(run)
+        assert run.status == "paused"
+        assert book.answer(run, "Yes", review_edits=False)
+        await settle(run)
+        return run
+    run = asyncio.run(main())
+    assert run.status == "done", run.error
+    assert content_of("doc-1") == "<p>Rewritten.</p>"
+    assert run.request["reviewEdits"] is False
+
+
+def test_a_resume_carries_the_review_switch(book, monkeypatch):
+    run = server_runs.Run.__new__(server_runs.Run)
+    run.request = {"reviewEdits": True}
+    run.agent = None
+    server_runs.RunEngine._set_review_edits(run, False)
+    assert run.request["reviewEdits"] is False
+    server_runs.RunEngine._set_review_edits(run, None)
+    assert run.request["reviewEdits"] is False
+
+
 def test_a_question_asked_before_a_restart_can_still_be_answered(book, monkeypatch):
     """2026-10-18: a deploy restarted the API three seconds after the run asked; every answer got 409."""
     provider = Scripted([{"text": "", "calls": [("q1", "ask_user", '{"question":"继续哪一章？","options":["第二章","第五章"]}')]},
@@ -670,6 +759,33 @@ def test_a_run_survives_a_restart_at_its_last_completed_step(book, monkeypatch):
     assert any(m.get("role") == "tool" and m.get("toolCallId") == "c1" for m in replayed)
 
 
+def test_a_title_renamed_by_heading_still_resolves_after_a_restart(book, monkeypatch):
+    provider = Scripted(["<canvas><h1>Chapter One: Dawn</h1><p>alpha</p></canvas>",
+                         '<canvas chapter="Chapter 1"><h1>Chapter One: Dawn</h1><p>after restart</p></canvas>', "done."], by_step=True)
+    monkeypatch.setattr(server_generation, "_dispatch_provider", provider)
+
+    async def main():
+        run = book.submit("alice", "book-1", request(reviewEdits=False))
+        while run.record.get("steps", 0) < 1:
+            await asyncio.sleep(0.001)
+        run.task.cancel()
+        try:
+            await run.task
+        except asyncio.CancelledError:
+            pass
+        fresh = server_runs.RunEngine()
+        monkeypatch.setattr(server_runs, "engine", fresh)
+        await fresh.recover()
+        revived = fresh.get("alice", run.id)
+        await settle(revived)
+        return revived
+    revived = asyncio.run(main())
+    assert revived.status == "done", revived.error
+    assert content_of("doc-1") == "<h1>Chapter One: Dawn</h1><p>after restart</p>"
+    titles = [d["title"] for d in server_documents.list_documents("alice", "book-1")]
+    assert titles == ["Chapter One: Dawn", "Chapter 2"]
+
+
 def test_endpoints_start_list_and_stop(book, monkeypatch):
     from fastapi.testclient import TestClient
     provider = Scripted(["<canvas><p>via http</p></canvas>", "ok"])
@@ -697,3 +813,65 @@ def test_endpoints_start_list_and_stop(book, monkeypatch):
         bad = client.post("/api/books/book-1/runs", json={"prompt": ""}, headers={"x-csrf-token": "tok-1"})
         assert bad.status_code == 400
     assert strip_diff_markup(content_of("doc-1")) == "<p>via http</p>"
+
+
+def _wait_for(client, run_id: str, statuses) -> Dict[str, Any]:
+    import time
+    for _ in range(300):
+        run = client.get(f"/api/books/book-1/runs/{run_id}").json()["run"]
+        if run["status"] in statuses:
+            return run
+        time.sleep(0.01)
+    raise AssertionError(f"run {run_id} never reached {statuses}: {run['status']} {run.get('pause')}")
+
+
+def test_http_a_run_with_review_off_writes_text_and_its_heading_titles_the_chapter(book, monkeypatch):
+    from fastapi.testclient import TestClient
+    provider = Scripted(["<canvas><h1>Chapter One: Dawn</h1><p>via http</p></canvas>", "ok"])
+    monkeypatch.setattr(server_generation, "_dispatch_provider", provider)
+    with TestClient(api_server.app) as client:
+        client.cookies.update({"web_canvas_session": "sess-1", "csrf_token": "tok-1"})
+        res = client.post("/api/books/book-1/runs", json=request(reviewEdits=False), headers={"x-csrf-token": "tok-1", "x-client-id": "tab-1"})
+        assert res.status_code == 200, res.text
+        _wait_for(client, res.json()["run"]["id"], ("done",))
+    assert content_of("doc-1") == "<h1>Chapter One: Dawn</h1><p>via http</p>"
+    assert server_documents.list_documents("alice", "book-1")[0]["title"] == "Chapter One: Dawn"
+
+
+def test_http_an_answer_and_a_resume_carry_the_review_switch(book, monkeypatch):
+    from fastapi.testclient import TestClient
+    provider = Scripted([{"text": "", "calls": [("q1", "ask_user", '{"question":"Rewrite it?","options":["Yes","No"]}')]},
+                         "<canvas><p>Rewritten.</p></canvas>", "Done."], by_step=True)
+    monkeypatch.setattr(server_generation, "_dispatch_provider", provider)
+    with TestClient(api_server.app) as client:
+        client.cookies.update({"web_canvas_session": "sess-1", "csrf_token": "tok-1"})
+        headers = {"x-csrf-token": "tok-1", "x-client-id": "tab-1"}
+        run_id = client.post("/api/books/book-1/runs", json=request(), headers=headers).json()["run"]["id"]
+        _wait_for(client, run_id, ("paused",))
+        res = client.post(f"/api/books/book-1/runs/{run_id}/answer", json={"answer": "Yes", "reviewEdits": False}, headers=headers)
+        assert res.status_code == 200, res.text
+        _wait_for(client, run_id, ("done",))
+        assert content_of("doc-1") == "<p>Rewritten.</p>"
+        seen: List[Any] = []
+        monkeypatch.setattr(server_runs.engine, "resume", lambda run, review_edits=None: seen.append(review_edits) or True)
+        assert client.post(f"/api/books/book-1/runs/{run_id}/resume", json={"reviewEdits": False}, headers=headers).status_code == 200
+        assert client.post(f"/api/books/book-1/runs/{run_id}/resume", headers=headers).status_code == 200
+    assert seen == [False, None]
+
+
+def test_http_a_resume_switch_reaches_the_run_and_its_next_write(book, monkeypatch):
+    from fastapi.testclient import TestClient
+    busy = {"raise": server_generation.ProviderError("xAI API error (503): busy", status=503)}
+    provider = Scripted([busy] * 5 + ["<canvas><p>Resumed text.</p></canvas>", "Done."])
+    monkeypatch.setattr(server_generation, "_dispatch_provider", provider)
+    with TestClient(api_server.app) as client:
+        client.cookies.update({"web_canvas_session": "sess-1", "csrf_token": "tok-1"})
+        headers = {"x-csrf-token": "tok-1", "x-client-id": "tab-1"}
+        run_id = client.post("/api/books/book-1/runs", json=request(), headers=headers).json()["run"]["id"]
+        _wait_for(client, run_id, ("paused",))
+        res = client.post(f"/api/books/book-1/runs/{run_id}/resume", json={"reviewEdits": False}, headers=headers)
+        assert res.status_code == 200, res.text
+        _wait_for(client, run_id, ("done",))
+        assert server_runs.engine.get("alice", run_id).request["reviewEdits"] is False
+    assert content_of("doc-1") == "<p>Resumed text.</p>"
+

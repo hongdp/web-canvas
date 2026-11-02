@@ -72,6 +72,14 @@ export const markSaved = (id: string, sent: ServerCopy, revision: number | undef
   })
 }
 
+/** Called after a server copy of a chapter is adopted (services/pastedImages re-applies image swaps). */
+const adoptListeners = new Set<(id: string) => void>()
+
+export function onChapterAdopted(listener: (id: string) => void): () => void {
+  adoptListeners.add(listener)
+  return () => { adoptListeners.delete(listener) }
+}
+
 /** The server's copy of a chapter, adopted as synced (it never marks the chapter unsynced). */
 export const adoptServerChapter = (id: string, server: { title?: string; content: string; revision?: number }) => {
   writeDocs(d => d.id !== id ? null : {
@@ -84,6 +92,7 @@ export const adoptServerChapter = (id: string, server: { title?: string; content
   })
   const doc = useAppStore.getState().documents.find(d => d.id === id)
   if (doc) recordServerCopy(id, doc)
+  adoptListeners.forEach((listener) => listener(id))
 }
 
 /**

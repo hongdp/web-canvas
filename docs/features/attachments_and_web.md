@@ -123,8 +123,10 @@ provider's `webAccess` setting is on (default on) and the server has a browser.
   numbers `web_read` marks them with (`[image 3: alt]`, where they sit —
   lazy-loading `data-src` and the like included, icons by size attribute
   and SVGs skipped). Each is fetched by the server (Referer set to the page,
-  redirects checked hop by hop, 8 MB cap), shrunk to 1200 px JPEG (Pillow,
-  else ffmpeg, else embedded raw under 1.5 MB), and registered in the run's
+  redirects checked hop by hop, 8 MB cap), shrunk to 1200 px JPEG by Pillow
+  (2026-11-01: only JPEG, PNG, GIF or WebP, as the bytes' own header says,
+  at most 40M pixels; anything else is refused — no ffmpeg, no raw
+  fallback), and registered in the run's
   image registry; the model gets `{{IMAGE_PLACEHOLDER_n}}` tokens to place
   in its write, which `restore` turns into `<img src="data:…">`. At most 20
   per call. This replaced the Import-from-URL modal and its scrape pipeline
@@ -283,7 +285,8 @@ second apart to keep the load on it low.
 - **into="chapter"**: one page (optionally a ¶ range) straight into a
   chapter, its pictures fetched and inlined (`<img src="data:…">`, 40 at
   most) and a source link appended (`source_link=false` drops it); "# x"
-  becomes `<h2>`. A reviewable diff like any write; at most 150,000
+  becomes `<h2>`. A reviewable diff like any write (text in Direct mode,
+  agentic_chat_loop.md §0); at most 150,000
   characters per call.
 
 - **The agent prompt says a token inserts a picture** (user decision,
@@ -312,6 +315,178 @@ sonnet-5-5; grok-4.7 and sonnet both kept the labels once given plainly).
 A chapter's linked pictures are loaded 20 at a time first, with progress;
 the turn's 30-picture limit does not apply, since none enter the
 conversation. A failed batch keeps the lines already written.
+
+### 2f. Images in a pasted web fragment (2026-10-19)
+
+Copying part of a web page and pasting it into a chapter kept each
+`<img src="http://…">` as a remote address. The app is served over https,
+so an http image is mixed content the browser refuses, and a remote host can
+disappear anyway; a lazy-loading page also leaves placeholders that point at
+nothing. Now a paste imports its images.
+
+- **In the editor** (`PastedImageImport`, `components/editorExtensions.ts`;
+  `utils/pastedImages.ts`): before ProseMirror parses the pasted HTML,
+  forum lazy-load placeholders are replaced by the address their lazy
+  attribute holds (`data-original`, `data-src`, `zoomfile`, `file`…) or
+  dropped. A src on a known forum placeholder path
+  (`images/default/attachimg.gif`, `static/image/common/none.gif` /
+  `loading.gif` / `nophoto.gif`) or an inline `data:` image with a lazy
+  address is a placeholder; a generic spacer name (`blank.gif`,
+  `loading.gif`, `spacer.gif`…) only on evidence — a lazy attribute beside
+  it, or a declared size of at most 1x1 — since a real picture may carry such
+  a name. A path-relative lazy address is resolved against the forum root in
+  a forum placeholder's own src (the part before `static/image/…` or
+  `images/default/…`); next to a generic spacer it is dropped. The paste
+  lands; its remote addresses (at most 100, `MAX_PASTE_IMPORT`; an address
+  pasted with whitespace around it is trimmed in the HTML too, so the swap
+  finds it; one already imported in this chapter — the same fragment pasted
+  again — is swapped in the paste itself, not fetched again) go to the
+  server in batches of 6 (`services/pastedImages.ts`), and the batches that
+  have come back are swapped for the data URLs in one transaction at most
+  every 3 s (`LANDING_COALESCE_MS`) and at once when the import ends, so a
+  slow host does not hold back the rest and a long paste does not save the
+  whole chapter once per batch. Images are found by src, so typing
+  meanwhile cannot misplace one and the selection stays put. A failed image
+  keeps its address (logged).
+- **One undo step**: the swap is an attribute step with
+  `addToHistory: false`, so Undo after it still removes the whole paste. It
+  is an ordinary transaction otherwise: `onUpdate` publishes it, and the
+  store, IndexedDB and the server keep the data URLs — they survive reload.
+  Every import is recorded per chapter (`importedByDoc`), so an editor
+  mounted later for that chapter re-applies it too — including at mount,
+  when its content already holds an imported web address — until no editor
+  shows the chapter and nothing is in flight for it (then it is forgotten,
+  so the data URLs do not pile up). An imported image dropped or pasted
+  back with its web address (dragged while its import landed) is swapped in
+  the same transaction, looking only at the inserted ranges. An import
+  that lands while its image is not in the chapter (the paste undone, the
+  image deleted) is re-applied when any Undo or Redo brings the image back.
+  A chapter's map is kept until its swapped HTML has synced (no imported
+  web address left in a synced copy); a server copy adopted meanwhile for a
+  chapter no editor shows (`onChapterAdopted` in `store/documentSync.ts`)
+  gets the swaps back in the store, and after an external replacement of the editor's content (a
+  server copy adopted through `setContent`) the imports are landed again as
+  an ordinary transaction, so the store gets the data URLs back too. A
+  replacement while the chapter is read-only (a conflict adopted mid-run, a
+  run's preview) is marked, not dropped, and lands when the editor turns
+  editable again (the plugin view's update; nothing is scanned per streamed
+  chunk).
+- **Where a result lands**: the chapter's live editor — the one pasted into,
+  or the one mounted for that chapter since (editors are remounted per
+  chapter; `liveEditors` knows the current one), so coming back to the
+  chapter does not replace the document or move the cursor. With no editor
+  for the chapter it goes into the chapter's stored HTML
+  (`applyImportedImagesToStore`: a string edit of exactly the `src` of those
+  `<img>` tags, saved by `updateDocument`). After a reload or a switch to
+  another book the result has nowhere to go and is lost; those images keep
+  their web address. While a run writes the chapter the swap waits, and
+  before every swap it waits until this tab's copy of the chapter reaches
+  the server's revision (`waitForRunWrites`, at most 20 s; at once, with no
+  request, when no run is active and none ended in the last 30 s — while one
+  is, for every chapter, since a tool may write one it never locked; it asks
+  `GET /api/books/{id}/documents/{doc}/revision`, the revision alone, and
+  batches landing together share one wait): a run's write — after a lock, or by a tool on a chapter that was
+  never locked — may still be on its way, and swapping first would save the
+  old HTML against the new revision and draw a 409.
+- **On the server** (`POST /api/web/paste-images`,
+  `server_web.paste_images`): login required; batches of 6 (a tab loaded
+  before that change sends 12, still taken). The editor keeps at most 2
+  import requests in flight across all its pastes (the browser's few
+  connections per host also carry chapter saves and run posts). An account
+  has 2 request places (per-account caps assume trusted accounts:
+  registration is open); a request waits up to 3 s for one, and up to 10 s
+  for its first fetch slot, then gets 429 with `Retry-After` — never an
+  error per image for having waited — which the editor keeps retrying,
+  backing off, for up to 3 minutes in all (a user's later paste may queue
+  behind their earlier one). Once started, a request has 40 s, so the whole
+  stays under a reverse proxy's usual 60 s; a request whose client went away
+  is cancelled, its queued images leaving the queue unfetched. httpx with no
+  kept-alive connections, a cookie jar that stores nothing, and one TLS
+  context built once; the image's own origin as referrer; shrunk like
+  `web_images` (1200 px JPEG). Fetches across all paste requests share 4
+  slots (`FairSlots`): uncontended, one account may use them all;
+  contended, a freed slot goes round-robin to the next waiting account, so
+  one account's queued images cannot crowd out another's. A slot is held
+  from the fetch through the decode (a fetched body waiting for its decode
+  counts), and when a request gives up mid-decode, until the decode thread
+  finishes; decodes run on a pool of 4 threads and share 384 MB of decode
+  memory by their estimated cost (`ByteBudget`, first come first served),
+  so one large photo may decode while the others wait. Limits: redirects
+  checked hop by hop (at most 5, six requests); a response with a
+  `Content-Encoding` other than identity is refused (httpx would inflate a
+  tiny br/zstd/gzip body before any check), a `Content-Length` over 8 MB is
+  refused, and the raw bytes are cut at 8 MB as they stream; `shrink_image`
+  then decodes only JPEG, PNG, GIF or WebP named by the bytes' own header
+  (never the upstream `Content-Type`), within 40 megapixels and 100 scans
+  for JPEG, 16 megapixels for PNG, GIF and WebP, and 320 MB for one decode,
+  estimated from the header (`image_decode_cost`) with per-format bytes per
+  pixel MEASURED on Pillow 12.2 and rounded up 20–30%
+  (`DECODE_BYTES_PER_PIXEL`: PNG/GIF 8.5, 13 with alpha; WebP 21.5 / 23;
+  JPEG 9.5 per pixel of its drafted size — drafted to the thumbnail's real
+  target, so a wide image scales too — plus, for a progressive JPEG, 2.4
+  bytes per coefficient sample at full size, the samples per pixel read
+  from its frame header: 1.5 for 4:2:0, 3 for 4:4:4, 4 for CMYK). The
+  backend tests re-measure WebP, RGBA PNG and progressive 4:2:0, 4:4:4 and
+  CMYK JPEGs in a fresh process and hold the table between the measurement
+  and 2.5 times it. Palette and 1-bit images get colour before they are
+  shrunk (Pillow would use nearest-neighbour). Anything it cannot read is a
+  failure; one image has 25 s for all its hops, a request 40 s counted from
+  its first slot. The client gets one fixed error per image ("could not be
+  imported"); the reason goes to the log only, with the address reduced to
+  scheme, host and path and every control character escaped (a
+  non-printable host is refused outright), so the endpoint cannot be used
+  to probe what answers where. Images the request's deadline caught still
+  queued for a slot come back marked `retry` and the editor sends them
+  again; so does a whole batch answered 429. The editor waits between
+  tries doubling from 2 s (never less than `Retry-After`, at most 15 s), for
+  up to 3 minutes in all. `image_decode_cost` makes `shrink_image`'s cheap
+  refusals (format, pixels, scans, the 320 MB cap) before an image is queued
+  for decode memory, so a doomed image never holds up the queue.
+- **Which addresses** (`paste_targets`, `paste_address_allowed`): globally
+  routable ones only — `ipaddress.is_global`, and for IPv6 also inside
+  `2000::/3`, so a range `is_global` misjudges (SIIT `::ffff:0:0:0/96`)
+  fails closed; CGNAT/tailnet `100.64.0.0/10` and documentation ranges are
+  out, the IPv6 ranges that embed or translate to an IPv4 address (NAT64,
+  IPv4-compatible, 6to4, Teredo) and site-local `fec0::/10` are refused
+  outright, and an IPv4-mapped address is judged as its IPv4 — plus exactly
+  the LAN hosts named in `PASTE_IMAGE_LAN_HOSTS` (`host:port`, `[v6]:port`,
+  or `host` for its scheme's default port). Loopback, link-local (the cloud
+  metadata address), multicast and unspecified addresses are refused even
+  when named, and so is a non-ASCII host name or an address with
+  credentials. "Globally routable" is not "outside this LAN": the host's own
+  interface networks (`local_networks`, re-read every 5 minutes) are
+  refused unless named, by pasted images and the agent's browser alike
+  (`is_blocked_address`): its own addresses, the gateway-less routes of
+  non-tunnel interfaces that hold one of them, its default gateways, and
+  its global IPv6 networks widened to `PASTE_LOCAL_IPV6_PREFIX` (default
+  /64; /56 for a home LAN with a delegated prefix, so a sibling /64 counts —
+  wider by default would refuse a hosting provider's neighbouring
+  customers). Tunnel interfaces (point-to-point: WireGuard, Tailscale, tun)
+  are not the LAN — a VPN's `0.0.0.0/1` routes would otherwise refuse every
+  public address — but a tunnel's own address is, as itself alone (/128). Read from `/proc` on Linux; elsewhere from psutil (its IPv6
+  netmasks converted to prefix lengths); without either, only the default
+  route's own address (an IPv6 one as its /64), with a warning once. The
+  router's public (WAN) address is not visible from the host and not
+  refused (docs/deployment.md). A named entry may carry a path prefix
+  (`host:port/pics/`; a trailing `/` is added), checked against the path
+  the request really sends (`wire_path`: httpx resolves `..`), and a path
+  whose segments are dot segments once percent-decoded (`%2e%2e`) or hold
+  an encoded slash or backslash is refused; a named entry is open to every
+  account, since registration is open. Every address the name resolves to must pass, and the
+  connection goes to a checked address — IPv6 and IPv4 interleaved, 5 s to
+  connect to each — the URL's host replaced by that IP, the `Host` header
+  and TLS SNI/verification keeping the name, so a name that answers
+  differently on a second lookup (DNS rebinding) reaches nothing the check
+  refused. Through `WEB_PROXY` (public addresses only) the checked IP goes to
+  the proxy as well, so the proxy's own lookup cannot rebind the name. Only
+  a SOCKS5 proxy (`socks5://`, `socks5h://`; httpx has no SOCKS4) is used: it carries the SNI name, so https works (it needs
+  `httpx[socks]`; without it public images fail closed, with a warning at
+  startup). An HTTP proxy's tunnel cannot carry the name of a pinned address,
+  so with one, public pasted images are refused outright (a startup warning
+  says so). Named LAN hosts are fetched
+  directly. An image server on the LAN works once its `host:port` is named
+  (docs/deployment.md). The agent's `web_*` tools keep refusing every
+  private address.
 
 ## 3. Not built
 

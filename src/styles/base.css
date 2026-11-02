@@ -39,3 +39,16 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--border-color-hover);
 }
+
+/* Read by assistive technology, not shown (e.g. why a control is held). */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

@@ -10,6 +10,10 @@ loop is `scripts/wc_agent/` alone, run by `scripts/server_runs.py`. Where
 this spec names a TypeScript file under `src/agent/`, read the Python module
 of the same name (`run.ts` → `wc_agent/run.py`, `tools/documentWrites.ts` →
 `wc_agent/tools/document_writes.py`, `reminders.ts` → `wc_text/reminders.py`, …).
+**Direct mode (2026-11-01):** every "reviewable diff" below holds while
+review is on, the default. With the chat input's switch on Direct
+(`reviewEdits: false`) a write lands as text instead, unless the chapter
+already holds pending markup — see "With review off" under §0's `DocState`.
 §0 is the design as it stands. §4 records why each part is the way it is,
 and the implementation history below records how it got there.
 
@@ -114,6 +118,24 @@ module, then one entry in `CHAT_TOOLS` (`useChatLLM.ts`).
   `diffHtml(reviewBase, html)`. So several writes in one run compose into
   one reviewable diff per chapter, and a change still under review stays
   under review.
+
+  **With review off** (`RunState.review_edits`, the run request's
+  `reviewEdits: false` from the chat input's switch): `commit_doc` stores
+  `html` itself, and a selection turn's write (`commit_local`) is stored
+  accepted. The version snapshot before the change is still taken. A chapter
+  whose stored content holds pending markup is the exception
+  (`applies_directly`): its write is stored as the diff, with a note in the
+  result, because `html` already has the earlier hunks applied and storing it
+  would accept them unasked. A direct write that changes the leading `<h1>`
+  (the reviewed heading, `reviewed_h1_text`) renames the chapter
+  (`_title_follows_heading`, on `title_following_heading`: a chapter's title
+  IS its leading heading; titles may repeat); the result says so, and the old title keeps resolving to the chapter for the
+  rest of the run (`RunState.renamed_from`, kept in the run snapshot). With
+  review on, the title follows the heading on Accept instead
+  (`titleFollowingHeading`). A running run keeps its mode (the switch is held only then; a queued run keeps the mode it was sent with); a `/resume` or `/answer` carries the switch's current
+  value, and the paused run continues in that mode — each chapter the run
+  holds is rebased on its stored text first (`set_review_mode`), so its
+  earlier hunks are neither accepted nor re-marked by the switch.
 - **Guards.**
   - Seen-content rule: an `<edit>` on a chapter whose HTML this run has not
     shown the model is refused, and the refusal tells it to read the chapter
@@ -231,17 +253,26 @@ module, then one entry in `CHAT_TOOLS` (`useChatLLM.ts`).
   hash), or it is kept. The result tells the model the chapters after it
   moved up.
 - **Renumbering** after a deletion is `rename_chapter` on each chapter after
-  it, in one reply. A rename carries the chapter's leading `<h1>` along when
-  it read the old title (`renameHeading`, the editor header's linkage), so
-  each chapter is one call, not a rename and an edit.
+  it, in one reply. A rename rewrites the chapter's leading `<h1>` (a title
+  IS that heading, 2026-11-01; the editor header does the same), so each
+  chapter is one call, not a rename and an edit. While the heading has a
+  change under review the rename is refused: the review decides it first.
 - **Renaming, and undoing a wrongly titled new chapter** (user request,
   2026-10-06). `rename_chapter` renames an existing chapter. Its description
   says to rename only what the user asked for, or a chapter added this turn,
   and that it never adds a chapter. A rename of a chapter that does not exist
   answers with how a chapter is added (`new_chapter`), because it is most
-  often a "create" in disguise (see "Why a run loops" below). Its result says when the
-  chapter's first heading still reads the old title. A title another chapter
-  has is refused.
+  often a "create" in disguise (see "Why a run loops" below). A chapter's
+  title IS its leading `<h1>` (2026-11-01): a rename rewrites that heading
+  (with a version kept first when the heading read something other than the
+  old title), even when the title is already the requested one, and is
+  refused while the heading has a change under review from an earlier turn
+  (a heading the run itself wrote — `RunState.heading_changed`, kept in the
+  snapshot — is rewritten in its pending change, and the title then follows
+  on Accept; only a chapter created this run is retitled at once) and
+  when the user edited the chapter meanwhile (read it again, then rename).
+  Titles may repeat: a title another chapter has is no refusal, and the
+  result names that chapter.
   - With `replace=true`, a chapter this run created gives its text to the
     chapter that has the title and is removed. This is the fix for
     `new_chapter="第二章 起程"` written when "第二章 启程" was meant. The text
@@ -1864,8 +1895,8 @@ interface AgentTouchedChapter {
 | `grep` | read | native | regex over every chapter's text, or only those named (lazy contents loaded first). Output "snippets" (chapter, offset, context) or "chapters" (counts). A broken regex is searched literally. Its trace names the scope ("in the whole book" or "in #13"); "→ 30 in 1 chapter(s)" without it read as "grep only searches one chapter". Chapters whose text could not be loaded are listed as not searched, not reported as having no match. Replaced `search_book` (user request, 2026-10-06): grep is the search interface models already know |
 | `open_chapter` | navigate | native | ONLY to show the user a chapter (`setActiveDocumentId`); writing never needs it (D2). Says "already open" when it is. Refused while a selection rewrite is pending |
 | `delete_chapter` | write | native (no tag form) | Deletes a chapter created this run or an empty one at once; one with text only after the user presses Delete (the turn ends asking). Runs after every other call of its reply, renames included; reports the renumbering (§0.4) |
-| `rename_chapter` | write | native (no tag form) | `{chapter, title, replace?}`. Renames an existing chapter (only what the user asked for, or one added this turn); a taken title is refused; a missing chapter is answered with how one is added. `replace=true` moves a chapter created this run into the one with that title (in place, reviewable) and removes it (§0). A leading `<h1>` that read the old title follows the rename. Runs last in its reply |
-| `polish_chapter` | write | native (no tag form) | D9. Only when the user asks. Rewrites the chapter chunk by chunk with the polish model, as a reviewable diff, and makes the model read it again before editing |
+| `rename_chapter` | write | native (no tag form) | `{chapter, title, replace?}`. Renames an existing chapter (only what the user asked for, or one added this turn); titles may repeat; a missing chapter is answered with how one is added. `replace=true` moves a chapter created this run into the one with that title (in place, reviewable) and removes it (§0). The leading `<h1>` takes the new title (with review off, stored as text); refused while that heading has a change under review from an earlier turn, or when the user edited the chapter meanwhile. Runs last in its reply |
+| `polish_chapter` | write | native (no tag form) | D9. Only when the user asks. Rewrites the chapter chunk by chunk with the polish model, as a reviewable diff (as text with review off), and makes the model read it again before editing |
 | `analyze_book` | read | native | **Since 2026-10-10 `read` with a `task` ([read_and_list.md](read_and_list.md)); the old name is an alias.** D7. Notes from reading the whole book (or the chapters named) in batches, one model call per batch, for a task that needs all of it at once. Batches are packed by `ANALYZE_BATCH_TOKENS` per provider (tokens, converted by the text's CJK share; under each window and long-context price line — 140k for grok, whose price doubles past 200k), and an attachment can be limited to `section` (one heading or a run, "第10–20章") or `paragraphs`. A run estimated past 200,000 input tokens (`planAnalysis`) is not started: the model gets the estimate, asks the user with ask_user, and calls again with `confirmed: true` (the consent the retired toggle had; a live run read a long attachment whole for a task that needed a few chapters). Stop ends it between batches, keeping the notes so far. |
 
 Phase 3+: `analyze_book` (Rung 2 map-reduce, approval-gated, replaces the

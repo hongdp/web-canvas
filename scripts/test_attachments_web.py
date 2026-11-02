@@ -279,6 +279,37 @@ def test_shrink_image_bounds_the_longest_side_and_flattens_alpha():
         server_web.shrink_image(b"not an image" * 200_000, "application/octet-stream")
 
 
+def test_shrink_image_reads_only_the_four_web_formats_by_their_header():
+    Image = pytest.importorskip("PIL.Image")
+    import io
+    for fmt in ("JPEG", "PNG", "GIF", "WEBP"):
+        buf = io.BytesIO()
+        Image.new("RGB", (40, 30), (0, 128, 255)).save(buf, fmt)
+        assert server_web.image_format(buf.getvalue()) == fmt
+        small, mime = server_web.shrink_image(buf.getvalue(), "application/octet-stream")
+        assert mime == "image/jpeg" and small[:3] == b"\xff\xd8\xff"
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 30)).save(buf, "BMP")
+    # A streaming manifest, a playlist, an SVG, a BMP: refused whatever the Content-Type says.
+    for body in (b'<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period><BaseURL>http://192.0.2.1/</BaseURL></Period></MPD>',
+                 b"#EXTM3U\n#EXTINF:1,\nhttp://192.0.2.1/x.ts\n", b'<svg xmlns="http://www.w3.org/2000/svg"/>', buf.getvalue()):
+        assert server_web.image_format(body) is None
+        with pytest.raises(server_web.WebError, match="not a JPEG"):
+            server_web.shrink_image(body, "image/png")
+
+
+def test_shrink_image_refuses_a_header_that_lies_and_a_pixel_bomb():
+    Image = pytest.importorskip("PIL.Image")
+    import io
+    with pytest.raises(server_web.WebError, match="could not be read"):
+        server_web.shrink_image(b"\x89PNG\r\n\x1a\n" + b"garbage" * 100, "image/png")
+    buf = io.BytesIO()
+    Image.new("1", (8000, 6000)).save(buf, "PNG")  # 48M pixels in a few KB
+    assert len(buf.getvalue()) < 100_000
+    with pytest.raises(server_web.WebError, match="pixels"):
+        server_web.shrink_image(buf.getvalue(), "image/png")
+
+
 LITE_HTML = """<html><body><table>
 <tr class="result-sponsored"><td><a class="result-link" href="https://ads.example/x">Ad</a></td></tr>
 <tr class="result-sponsored"><td class="result-snippet">buy now</td></tr>
