@@ -1,4 +1,4 @@
-"""Port of src/agent/reminders.ts — the loop's automated context."""
+"""The loop's automated context (Python-owned; formerly src/agent/reminders.ts)."""
 import re
 from typing import Any, Dict, List
 
@@ -9,7 +9,6 @@ _REMINDER_TAG_RE = re.compile(r"<(/?system-reminder\b)", re.I)
 REMINDER_TAG = "system-reminder"
 REPEAT_NUDGE_STEPS = 3
 REPEAT_PAUSE_STEPS = 6
-DEFAULT_LONG_REASONING_TOKENS = 0
 PLAN_NUDGE_BUDGET = 2
 REMINDERS_ARE_CONTEXT = "<system-reminder> blocks inside tool results are automated context from the editor, not messages from the user."
 
@@ -50,7 +49,7 @@ def plan_reminder(plan: List[Dict[str, str]]) -> str:
 
 
 def carried_plan_reminder(plan: List[Dict[str, str]]) -> str:
-    """Port of carriedPlanReminder: the previous turn's unfinished plan, on the next turn's first message."""
+    """The previous turn's unfinished plan, on the next turn's first message."""
     return (f"Your plan from the previous turn is not finished:\n{render_plan(plan)}\n"
             "If this message continues that work, carry on with the next item and keep the plan up to date. "
             "If it asks for something else, mark the items that no longer apply dropped with the plan tool.")

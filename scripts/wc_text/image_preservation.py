@@ -1,18 +1,17 @@
-"""Port of src/utils/imagePreservation.ts — placeholders in, tags out, and
-the safety net that puts back images a rewrite dropped."""
-import math
+"""Placeholders in, tags out, and the safety net that puts back images a
+rewrite dropped (Python-owned; formerly src/utils/imagePreservation.ts)."""
 import re
 from typing import Dict, List
 
 from .dom import Element, Node, inner_html, parse_fragment
-from .llm_context import _js_trim
+from .jsstr import js_round, js_trim as _js_trim
 
 _PLACEHOLDER_TOKEN_RE = re.compile(r"\{{0,3}\s*IMAGE[_\s-]?PLACEHOLDER[_\s-]?([0-9]+)\s*\}{0,3}", re.I)
 _PLACEHOLDER_IMG_TAG_RE = re.compile(r"<img\b[^>]*?IMAGE[_\s-]?PLACEHOLDER[_\s-]?([0-9]+)[^>]*>", re.I)
 
 
 def replace_images_with_placeholders(html: str, registry: List[Dict[str, str]]) -> str:
-    """Registry entries are {"placeholder", "tag"}; new tags are appended (mutated, like the TS)."""
+    """Registry entries are {"placeholder", "tag"}; new tags are appended to it (the caller's list is mutated)."""
     out = html
     for match in re.findall(r"<img[^>]+>", html):
         existing = next((e for e in registry if e["tag"] == match), None)
@@ -24,7 +23,7 @@ def replace_images_with_placeholders(html: str, registry: List[Dict[str, str]]) 
 
 
 def register_image(registry: List[Dict[str, str]], data_url: str, alt: str = "") -> str:
-    """Port of registerImage: an image the run fetched (web_images) joins the registry as a tag; its placeholder is returned."""
+    """An image the run fetched (web_images) joins the registry as a tag; its placeholder is returned."""
     safe_alt = (alt or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
     tag = f'<img src="{data_url}" alt="{safe_alt}">' if safe_alt else f'<img src="{data_url}">'
     existing = next((e for e in registry if e["tag"] == tag), None)
@@ -113,7 +112,7 @@ def reinsert_missing_images(new_html: str, original_html: str) -> Dict:
                 new_body.children.insert(0, clone)
             else:
                 # Math.round: halves go up, unlike Python's round().
-                at = min(len(new_blocks) - 1, math.floor(block_idx / len(orig_blocks) * len(new_blocks) + 0.5))
+                at = min(len(new_blocks) - 1, js_round(block_idx / len(orig_blocks) * len(new_blocks)))
                 _insert_after(new_blocks[at], clone)
             placed = True
 

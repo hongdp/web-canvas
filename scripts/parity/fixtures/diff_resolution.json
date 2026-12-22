@@ -36,6 +36,27 @@
      "accept"
     ],
     "output": ""
+   },
+   {
+    "input": [
+     "<table><tbody><tr><td><p>keep</p></td></tr><tr data-diff-row=\"delete\" data-diff-id=\"d1\"><td><p><del class=\"diff-deletion\" data-diff-id=\"d1\">old</del></p></td></tr><tr data-diff-row=\"insert\" data-diff-id=\"d1\"><td><p><ins class=\"diff-addition\" data-diff-id=\"d1\">new</ins></p></td></tr></tbody></table>",
+     "accept"
+    ],
+    "output": "<table><tbody><tr><td><p>keep</p></td></tr><tr><td><p>new</p></td></tr></tbody></table>"
+   },
+   {
+    "input": [
+     "<table><tbody><tr><td><p>keep</p></td></tr><tr data-diff-row=\"delete\" data-diff-id=\"d1\"><td><p><del class=\"diff-deletion\" data-diff-id=\"d1\">old</del></p></td></tr><tr data-diff-row=\"insert\" data-diff-id=\"d1\"><td><p><ins class=\"diff-addition\" data-diff-id=\"d1\">new</ins></p></td></tr></tbody></table>",
+     "reject"
+    ],
+    "output": "<table><tbody><tr><td><p>keep</p></td></tr><tr><td><p>old</p></td></tr></tbody></table>"
+   },
+   {
+    "input": [
+     "<table><tbody><tr data-diff-row=\"delete\" data-diff-id=\"d1\"><td><p><del class=\"diff-deletion\" data-diff-id=\"d1\">old</del></p></td></tr><tr data-diff-row=\"insert\" data-diff-id=\"d1\"><td><p><ins class=\"diff-addition\" data-diff-id=\"d1\">new</ins></p></td></tr></tbody></table>",
+     "accept"
+    ],
+    "output": "<table><tbody><tr><td><p>new</p></td></tr></tbody></table>"
    }
   ]
  }

@@ -1,4 +1,4 @@
-"""Port of src/utils/editHints.ts — the nearest paragraph to a failed SEARCH."""
+"""The nearest paragraph to a failed SEARCH (Python-owned; formerly src/utils/editHints.ts)."""
 import re
 from typing import Dict, List, Optional
 

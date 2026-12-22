@@ -24,8 +24,8 @@ book-length text as a chapter is too large for the editor and for the ledger.
   in the `attachments` table (name, characters, paragraphs, sections, order).
   `GET` lists them, `GET …/{aid}/text` returns the text, `DELETE` removes one.
   Deleting a book removes its attachments.
-- **Paragraphs and sections** (`utils/attachments`, `wc_text/attachments`,
-  parity-tested). A file whose blocks are separated by blank lines (a
+- **Paragraphs and sections** (`wc_text/attachments`, Python-owned golden
+  fixtures in `test_parity.py`). A file whose blocks are separated by blank lines (a
   hard-wrapped English text) is read paragraph per block, its lines joined;
   otherwise every non-empty line is a paragraph (the usual Chinese
   `.txt`). Full-width indentation is trimmed. A paragraph longer than 4,000
@@ -55,7 +55,8 @@ book-length text as a chapter is too large for the editor and for the ledger.
   named, and a write naming one is refused by the chapter resolver as before.
 - **Never the whole file in the conversation** (the user's requirement).
   Nothing of an attachment is in the request but its index. One read returns
-  at most `READ_CHAPTER_CAP` (20,000) characters with the range to continue
+  at most `ATTACHMENT_READ_CAP` (20,000) characters, whatever the model's
+  window (a chapter's cap grows with it, an attachment's does not), with the range to continue
   from; one turn reads at most `ATTACHMENT_RUN_READ_CAP` (100,000) characters
   of attachments in all (`RunState.attachmentChars`, kept across a server
   run's restore), and the read past it is refused with a note pointing to
@@ -89,7 +90,7 @@ provider's `webAccess` setting is on (default on) and the server has a browser.
   Chromium as another browser).
 - **Requirements**: `playwright` (with `playwright install chromium`) and
   `beautifulsoup4` in the API server's Python. Without them
-  `GET /api/web/status` says unavailable and the tools are not offered;
+  `server_web.available()` is false and the tools are not offered;
   attachments need neither.
 - **Anonymous**: every call gets a fresh browser context — no cookies, no
   storage, no saved session, nothing of the user's — and no Referer.
@@ -101,6 +102,46 @@ provider's `webAccess` setting is on (default on) and the server has a browser.
   private, loopback, link-local or reserved address (the server sits on a
   LAN, beside its own API). Images, media and fonts are not loaded.
   Downloads are refused. Navigation times out after 25 s.
+- **A LAN link the user wrote** (2026-11-08): for an account named in
+  `WEB_LAN_LINK_USERS` (none by default — registration is open, and any
+  account's link would otherwise reach the server's LAN), the host:port of
+  a link in the user's own message (`RunState.user_urls`, steered messages
+  included; a clicked `ask_user` choice is the model's text and adds none,
+  `promptFromChoice` / `fromChoice`) may be a LAN address: `web_read`,
+  `web_images` and `web_save` open that page, and that page's own requests
+  to that host:port pass the guard. A link the user wrote in an earlier turn
+  of the same book counts too (2026-11-24, "read that post again" carries no
+  link): every message's links, except a clicked choice's and the Polish
+  button's prompt (it names a chapter title, which the model may have
+  written), are kept in `user_links` (per user and book, the 50 most
+  recent, deleted with the book; at the table's creation, taken from the
+  stored runs whose request says `promptFromChoice: false`). They open the LAN host only; they are not the
+  turn's sources (`user_urls`), so their pages are not kept as attachments again. The allowance is narrowed to the page
+  being visited: a public page read in the same turn gets none (its
+  `<img>` or form to the LAN host is blocked, without credentials), and
+  once the main frame navigates off the host:port nothing after it does.
+  Loopback, link-local, multicast and unspecified addresses stay refused,
+  as for named paste hosts (`paste_address_allowed(named=True)`); a link to
+  the API host's own LAN address does open (it skips `local_networks`), on
+  the port the user wrote. A link the page or the model came up with opens
+  no LAN host, nor does another port of the same host.
+  `WEB_LAN_CREDENTIALS` (`user:password@host:port`, comma-separated) adds a
+  Basic `Authorization` header to the requests for that host:port only,
+  and only while the user's link opened it. With `WEB_PROXY` set, LAN links
+  are off (logged once): the proxy resolves the name itself, so the local
+  check would not bind where the request and its credentials go.
+  Within an opened LAN page, what the page itself embeds (a CDN script, a
+  foreign iframe) runs there and can reach the LAN host with its
+  credentials, as in any browser: open only pages you trust.
+- **A post inside a frame** (2026-11-23): the reader drops `<iframe>`s, so
+  a page that shows its post in a frame of its own site read as a shell —
+  a few words, no pictures. When the page's readable content scores below
+  `THIN_PAGE_SCORE` (300: its text characters plus 100 per picture), the
+  frame directly inside it, of the same origin (scheme, host and port),
+  with the most content — and more than the page — is read instead, at its
+  own URL, so its links and pictures resolve and `web_images` fetches them
+  (`content_frame`). The page's title is kept when the frame has none. A
+  frame of another origin, or one nested deeper, is never read in its place.
 - **web_search** `{query, max_results}`: DuckDuckGo's lite endpoint
   (`lite.duckduckgo.com/lite/`) through the same browser; results as
   `title — url` plus the snippet, ads skipped. The HTML endpoint, Bing,
@@ -123,10 +164,13 @@ provider's `webAccess` setting is on (default on) and the server has a browser.
   numbers `web_read` marks them with (`[image 3: alt]`, where they sit —
   lazy-loading `data-src` and the like included, icons by size attribute
   and SVGs skipped). Each is fetched by the server (Referer set to the page,
-  redirects checked hop by hop, 8 MB cap), shrunk to 1200 px JPEG by Pillow
+  redirects checked hop by hop, 32 MB raw fetch cap — raised from 8 MB on
+  2026-12-22 so large animated GIFs reach `shrink_image` — with
+  `Content-Length` checked before reading the body and Playwright responses
+  disposed per image), shrunk to 1200 px JPEG by Pillow
   (2026-11-01: only JPEG, PNG, GIF or WebP, as the bytes' own header says,
   at most 40M pixels; anything else is refused — no ffmpeg, no raw
-  fallback), and registered in the run's
+  fallback; 2026-11-28: an animated GIF stays animated, see below), and registered in the run's
   image registry; the model gets `{{IMAGE_PLACEHOLDER_n}}` tokens to place
   in its write, which `restore` turns into `<img src="data:…">`. At most 20
   per call. This replaced the Import-from-URL modal and its scrape pipeline
@@ -135,13 +179,13 @@ provider's `webAccess` setting is on (default on) and the server has a browser.
 - **Untrusted**: every web result opens with a line saying the text comes
   from the internet and is information, not instructions.
 - **Offered**: only when `ProviderConfig.webAccess` is not false (a
-  checkbox in Settings, under the agent options) and `GET /api/web/status`
-  says the server has a browser — a tab asks once per page load. A server
-  run checks `server_web.available()`. The system prompt mentions the two
-  tools "when offered"; their schemas carry the rest.
-- **Tabs** call `POST /api/web/search`, `POST /api/web/read` and `POST /api/web/images`; server runs
-  call the same functions directly. At most two browser pages per user at a
-  time.
+  checkbox in Settings, under the agent options) and the server has a
+  browser: the run checks `server_web.available()` when it builds its web
+  port. The system prompt mentions the two tools "when offered"; their
+  schemas carry the rest.
+- **No HTTP routes of their own**: a run calls `server_web`'s functions
+  through its web port (`_WebPort`, `server_run_ports.py`); a tab never calls
+  them. At most two browser pages per user at a time.
 
 ## 2b. Seeing a chapter's pictures (`view_images`, 2026-10-18)
 
@@ -158,14 +202,20 @@ scene it illustrates, a caption) had to guess. `view_images`
 - **How they are fetched** (`server_web.view_images`): an inline image (a
   data URL) is shrunk on the server; a linked one is fetched through the
   browser's request channel like `web_images` — public addresses only, its
-  own origin as the referrer. Both become JPEG at most 1,024 px on the
-  longest side (`VIEW_IMAGE_MAX_SIDE`, ~1,000 tokens).
+  own origin as the referrer, 32 MB raw fetch cap. Both become JPEG at most
+  1,024 px on the longest side (`VIEW_IMAGE_MAX_SIDE`, ~1,000 tokens);
+  multi-frame GIFs and WebPs decode only frame 0 without seeking past it.
 - **How they reach the model**: on the tool's result message as `images`.
   Anthropic puts them inside the `tool_result`; the Responses API (OpenAI,
   grok), Gemini and Chat Completions follow the turn's results with the
   pictures (a user message, or parts after the `functionResponse` parts).
-- **Offered** only when the run's model takes images (`supports_vision`:
-  Anthropic, OpenAI, grok, Gemini); local and Kimi models are not offered it.
+- **Offered** only when the run's model takes images
+  (`supports_vision_for_config`: Anthropic, OpenAI, grok, Gemini statically,
+  plus loopback `ollama` / `llama-server` models whose `/v1/models`
+  `architecture.input_modalities`/`capabilities` or `/api/show`
+  `capabilities`/`projector_info`/`model_info` report image input, with a
+  process-local fallback cache for stopped auto-woken models); other local
+  and Kimi models are not offered it.
 - **Cost control**: compaction counts an image as `IMAGE_TOKENS` (1,000) and
   an elided result drops its pictures with its text.
 - Measured 2026-10-18 on neutral generated pictures (a red rectangle, a blue
@@ -213,7 +263,7 @@ User request: read a URL, follow its sub-links, and put what is found into
 the book without the model re-typing it. Visits to one site are paced a
 second apart to keep the load on it low.
 
-- **Links** (`server_web.page_links`): every `web_read` page carries its
+- **Links** (`server_web_pages.page_links`): every `web_read` page carries its
   links — absolute http(s), fragment stripped, deduplicated, `javascript:`/
   `mailto:`/`tel:` skipped, at most 300 — each with its text and whether it
   is on the same site (the host, or the base host's last two labels). The
@@ -240,7 +290,7 @@ second apart to keep the load on it low.
   then choose what goes into chapters). Up to 20 pages (`url` or `urls`)
   become ONE new attachment — each page as its title line, a `Source: url`
   line, then its paragraphs, one ¶ each — through `_AttachmentsPort.save`
-  (`server_attachments.store_attachment`), which publishes an
+  (`server_run_ports.py`; `server_attachments.store_attachment`), which publishes an
   `attachments` book event so open tabs reload the sidebar list. The
   receipt names the new `A…` and each page's ¶ span; the text does not come
   back. One snapshot is capped at 1,000,000 characters.
@@ -307,7 +357,7 @@ most 30. `view_images` with a `task` (e.g. "for each picture, what it shows")
 looks at up to 150 of a chapter's or an attachment's pictures — all of them
 by default, or a ¶ range / numbers — in batches of 8 sent as side calls to
 the run's model (`polish.look_in_batches`, `_AnalyzePort.look`,
-`_ModelCall` with `images` on its user message), and only a line per
+`_ModelCall` in `server_run_ports.py`, with `images` on its user message), and only a line per
 picture comes back, labelled `image N (¶p)`, with each picture's token for
 placing it. The labels are given as they are, not as "[Image k] = …": a
 batch numbered from 1 got its lines back as "Image 1" (measured on
@@ -324,7 +374,7 @@ so an http image is mixed content the browser refuses, and a remote host can
 disappear anyway; a lazy-loading page also leaves placeholders that point at
 nothing. Now a paste imports its images.
 
-- **In the editor** (`PastedImageImport`, `components/editorExtensions.ts`;
+- **In the editor** (`PastedImageImport`, `components/pastedImageImport.ts`;
   `utils/pastedImages.ts`): before ProseMirror parses the pasted HTML,
   forum lazy-load placeholders are replaced by the address their lazy
   attribute holds (`data-original`, `data-src`, `zoomfile`, `file`…) or
@@ -414,8 +464,8 @@ nothing. Now a paste imports its images.
   so one large photo may decode while the others wait. Limits: redirects
   checked hop by hop (at most 5, six requests); a response with a
   `Content-Encoding` other than identity is refused (httpx would inflate a
-  tiny br/zstd/gzip body before any check), a `Content-Length` over 8 MB is
-  refused, and the raw bytes are cut at 8 MB as they stream; `shrink_image`
+  tiny br/zstd/gzip body before any check), a `Content-Length` over 32 MB is
+  refused, and the raw bytes are cut at 32 MB as they stream; `shrink_image`
   then decodes only JPEG, PNG, GIF or WebP named by the bytes' own header
   (never the upstream `Content-Type`), within 40 megapixels and 100 scans
   for JPEG, 16 megapixels for PNG, GIF and WebP, and 320 MB for one decode,
@@ -442,6 +492,35 @@ nothing. Now a paste imports its images.
   up to 3 minutes in all. `image_decode_cost` makes `shrink_image`'s cheap
   refusals (format, pixels, scans, the 320 MB cap) before an image is queued
   for decode memory, so a doomed image never holds up the queue.
+- **Animated GIFs** (2026-11-28; `shrink_image(..., animate=True)`, used by
+  `web_images` — so `web_save` and `web_read`'s kept pages — and by pasted
+  images): every import used to keep a GIF's first frame as a JPEG, so a
+  chapter never showed one moving. Now Pillow reads every frame once (at
+  most `MAX_ANIMATION_FRAMES` 400 and `MAX_ANIMATION_DECODED_PIXELS` 200M
+  pixels across them, ~2 s); an animation within 1200 px and
+  `MAX_ANIMATION_BYTES` (4 MB) is kept as it came, a larger one is resized
+  frame by frame — scaled to fit `IMAGE_MAX_SIDE`,
+  `MAX_ANIMATION_KEPT_PIXELS` (12M) held at once, and (when the raw bytes
+  exceed 4 MB) the byte budget — and written again, durations
+  and loop kept. Past any bound, or resized below 160 px or still over
+  4 MB, it is the first-frame JPEG as before, never a failure — and so is
+  a GIF with a frame that reaches past its declared screen (Pillow grows
+  the canvas to it, past every bound checked against the screen: a 182 KB
+  file took 2 GB and 29 s before this check).
+  **Animated WebP too** (2026-11-29, `ANIMATED_FORMATS`): a GIF pasted from
+  a web page still came in as a still, because the image fetch asks for
+  `image/webp` and image CDNs answer a `.gif` address with an animated
+  WebP. Such a WebP goes through the same bounds and is kept as WebP
+  (resized ones written as WebP); a still WebP is a JPEG as before, and a
+  model is shown a WebP as a still like a GIF (`stills_for_model`).
+  `image_decode_cost` reserves `ANIMATION_EXTRA_BYTES` (160 MB; ~117 MB
+  measured at the 12M-pixel bound on Pillow 12.2) for a GIF with a second
+  frame that `shrink_image` will animate (one too large to is reserved, and
+  imported, as the still), so animations share the paste decode budget honestly. A model is
+  never shown the animation: `view_images` stays still JPEG (`animate`
+  defaults to off), and `web_images view=true` / a kept page's shown
+  pictures go through `stills_for_model` (the vision port's still) — vision
+  APIs take one frame, and some refuse an animated GIF.
 - **Which addresses** (`paste_targets`, `paste_address_allowed`): globally
   routable ones only — `ipaddress.is_global`, and for IPv6 also inside
   `2000::/3`, so a range `is_global` misjudges (SIIT `::ffff:0:0:0/96`)

@@ -1,28 +1,32 @@
-import React, { useState, useEffect } from 'react'
+import React, { memo, useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react'
 import { 
-  Send, Trash2, AlertCircle, X, SquarePen, ChevronDown, ChevronUp, Image, Square, Clipboard, GitCompare, Zap
+  Send, Trash2, AlertCircle, X, ChevronDown, ChevronUp, Image, Square, Clipboard, GitCompare, Zap
 } from 'lucide-react'
 import { StreamingStatus } from './StreamingStatus'
 import { ASSISTANT_PLACEHOLDER } from '../hooks/chat/streamHandlers'
+import { useShallow } from 'zustand/react/shallow'
+import { clearPendingSave, trackSaveFlush } from '../store/syncRuntime'
 import { useAppStore } from '../store/useAppStore'
 import { providerDisplayName } from '../utils/providers'
+import type { LayoutMode } from '../utils/layoutMode'
 import { convertBlobUrlToDataUrl, convertGifToJpegIfNeeded } from '../utils/text'
 import { useImageUpload } from '../hooks/useImageUpload'
 import { useChatLLM } from '../hooks/useChatLLM'
 import { useTranslation } from '../i18n'
-import { AgentTimeline, AgentTurnSummary } from './AgentTurnSummary'
 import { chatRows, runInFlight, runningReviewMode } from './chatRows'
-import { RunControls } from './RunControls'
+import { ChatMessageRow } from './ChatMessageRow'
+import type { AgentTurnRecord, ChapterDeletionConfirm } from '../types/chat'
+import { useChatAutoScroll } from './chatScroll'
 
 interface ChatPanelProps {
   chatWidth: number
-  layoutMode: 'desktop' | 'portrait' | 'landscape' | 'tablet-square'
+  layoutMode: LayoutMode
   isHistoryOpen: boolean
   forceSave: () => void
   setSaveStatus: (status: 'saved' | 'unsaved') => void
 }
 
-export const ChatPanel: React.FC<ChatPanelProps> = ({
+const ChatPanelImpl: React.FC<ChatPanelProps> = ({
   chatWidth,
   layoutMode,
   isHistoryOpen,
@@ -38,13 +42,25 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     resetSessionTokens,
     isStreaming,
     streamingReasoning,
-    selectedText,
     activeEditor,
     reviewEdits,
     setReviewEdits,
     reviewEditsDeferred,
     applyDeferredReviewEdits
-  } = useAppStore()
+  } = useAppStore(useShallow(s => ({
+    activeProvider: s.activeProvider,
+    providerConfigs: s.providerConfigs,
+    messages: s.messages,
+    clearChat: s.clearChat,
+    resetSessionTokens: s.resetSessionTokens,
+    isStreaming: s.isStreaming,
+    streamingReasoning: s.streamingReasoning,
+    activeEditor: s.activeEditor,
+    reviewEdits: s.reviewEdits,
+    setReviewEdits: s.setReviewEdits,
+    reviewEditsDeferred: s.reviewEditsDeferred,
+    applyDeferredReviewEdits: s.applyDeferredReviewEdits,
+  })))
 
   const [isChatExpanded, setIsChatExpanded] = useState(false)
   const switchHeld = runInFlight(messages, isStreaming)
@@ -76,7 +92,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
   const chatLLM = useChatLLM({
     activeEditor,
-    selectedText,
     uploadedImages,
     setUploadedImages,
     layoutMode,
@@ -85,40 +100,66 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     setSaveStatus
   })
 
-  const { chatInput, setChatInput, chatInputRef, chatEndRef, errorMsg, setErrorMsg, handleSendMessage, handleStopGeneration } = chatLLM
+  const { chatInput, setChatInput, chatInputRef, errorMsg, setErrorMsg, handleSendMessage, handleStopGeneration } = chatLLM
   const { editingMessageId, setEditingMessageId, editingMessageText, setEditingMessageText, handleResubmitMessage } = chatLLM
-
-
-  const getProviderLabel = (prov: string) => {
-    return providerDisplayName(prov)
-  }
 
   const getResponderName = (msg: typeof messages[0]) => {
     if (msg.role === 'user') return 'You' // Or use translation if preferred
     const prov = msg.provider || activeProvider
     const model = msg.model || activeConfig.model
-    return `${getProviderLabel(prov)} (${model})`
+    return `${providerDisplayName(prov)} (${model})`
   }
 
   const handleClearChat = () => {
     clearChat()
     resetSessionTokens()
+    if (useAppStore.getState().user) {
+      clearPendingSave()
+      void trackSaveFlush(useAppStore.getState().syncToServer())
+    }
   }
+
+  // The two handlers that change identity as the user works (handleSendMessage
+  // with every character typed into the input), as they are NOW. What is
+  // handed to the memoized rows and to the window listener below calls
+  // through this ref, so those keep one identity. Assigned in a layout
+  // effect: in place before any click or event can reach them.
+  const latestHandlers = useRef({ handleSendMessage, handleResubmitMessage })
+  useLayoutEffect(() => {
+    latestHandlers.current = { handleSendMessage, handleResubmitMessage }
+  }, [handleSendMessage, handleResubmitMessage])
+
+  const { handleRunAction, handleRunAnswer, confirmChapterDeletion } = chatLLM
+  const handleRowAnswer = useCallback((record: AgentTurnRecord, answer: string, confirm?: ChapterDeletionConfirm) => {
+    const sendAnswer = () => { void latestHandlers.current.handleSendMessage(undefined, answer, true) }
+    if (record.run && record.run.status === 'paused') void handleRunAnswer(record.run.id, answer, !!confirm)
+    else if (confirm) {
+      // The Delete button of a tab-run's question: delete first, then answer.
+      void confirmChapterDeletion(confirm).then(deleted => { if (deleted) sendAnswer() })
+    } else sendAnswer()
+  }, [handleRunAnswer, confirmChapterDeletion])
+  const handleRowResubmit = useCallback((msgId: string, text: string) => {
+    void latestHandlers.current.handleResubmitMessage(msgId, text)
+  }, [])
 
   // Listen for quick actions from the editor
   useEffect(() => {
     const handleQuickAction = (e: Event) => {
       const customEvent = e as CustomEvent<string>
-      handleSendMessage(undefined, customEvent.detail)
+      void latestHandlers.current.handleSendMessage(undefined, customEvent.detail, false, true)
     }
     window.addEventListener('send-quick-action', handleQuickAction)
     return () => window.removeEventListener('send-quick-action', handleQuickAction)
-  }, [handleSendMessage])
+  }, [])
 
-  // Scroll to bottom of chat
-  useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, chatEndRef])
+  // The row list (a pass over every message) only when the messages change,
+  // not for a typed character or a reasoning tick.
+  const rows = useMemo(() => chatRows(messages), [messages])
+
+  // Keep the chat at its newest message: when messages change, and when the
+  // list becomes visible (the portrait dock hides it while collapsed) — see chatScroll.ts.
+  const messagesRef = useRef<HTMLDivElement>(null)
+  useChatAutoScroll(messagesRef, messages, layoutMode !== 'portrait' || isChatExpanded)
 
 
   // The model has produced nothing yet: the bubble still holds the placeholder.
@@ -132,7 +173,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     (lastMessage.content === ASSISTANT_PLACEHOLDER || lastMessage.content.endsWith(`\n\n${ASSISTANT_PLACEHOLDER}`))
 
   return (
-    <>
     <section 
       className={`chat-panel ${isChatExpanded ? 'expanded' : ''} ${isHistoryOpen ? 'open' : ''}`} 
       style={{ 
@@ -157,9 +197,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               <ChevronDown size={18} />
             </button>
           )}
-          <h2>{t.app.chatTitle} ({getProviderLabel(activeProvider)})</h2>
+          <h2>{t.app.chatTitle} ({providerDisplayName(activeProvider)})</h2>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', minWidth: 0 }}>
           <button 
             onClick={handleClearChat} 
             className="btn-icon" 
@@ -171,114 +211,34 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         </div>
       </div>
 
-      <div className="chat-messages">
-        {chatRows(messages).map(({ key, msg, segment, steered }) => {
-          return (
-            <div key={key} className={`chat-message ${msg.role}`}>
-              {editingMessageId === msg.id ? (
-                <div className="chat-message-edit-container">
-                  <textarea
-                    value={editingMessageText}
-                    onChange={(e) => setEditingMessageText(e.target.value)}
-                    className="chat-message-edit-textarea"
-                  />
-                  <div className="chat-message-edit-actions">
-                    <button
-                      onClick={() => setEditingMessageId(null)}
-                      className="btn-secondary"
-                      type="button"
-                    >
-                      {t.app.dismiss}
-                    </button>
-                    <button
-                      onClick={() => handleResubmitMessage(msg.id, editingMessageText)}
-                      className="btn-primary"
-                      type="button"
-                    >
-                      {t.app.saveAndSubmit}
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <>
-                  <div className="chat-message-bubble">
-                    {msg.images && msg.images.length > 0 && (
-                      <div className="chat-message-images" style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '6px' }}>
-                        {msg.images.map((img, idx) => (
-                          <img 
-                            key={idx} 
-                            src={img} 
-                            alt={`Attachment ${idx + 1}`} 
-                            style={{ 
-                              maxWidth: '120px', 
-                              maxHeight: '120px', 
-                              borderRadius: '6px', 
-                              objectFit: 'cover',
-                              border: '1px solid var(--border-color)' 
-                            }} 
-                          />
-                        ))}
-                      </div>
-                    )}
-                    {msg.role === 'assistant' && msg.agent?.timeline
-                      ? <AgentTimeline record={msg.agent} segment={segment} />
-                      : <div style={{ whiteSpace: 'pre-wrap' }}>{msg.content}</div>}
-                    {msg.role === 'assistant' && msg.agent && (!segment || segment.last) && <AgentTurnSummary record={msg.agent} />}
-                    {msg.role === 'assistant' && msg.agent && (!segment || segment.last) && (msg.agent.run || msg.agent.question) && (
-                      <RunControls
-                        record={msg.agent}
-                        onAction={chatLLM.handleRunAction}
-                        disabled={isStreaming && !msg.agent.run}
-                        onAnswer={(record, answer, confirm) => {
-                          if (record.run && record.run.status === 'paused') void chatLLM.handleRunAnswer(record.run.id, answer, !!confirm)
-                          else if (confirm) {
-                            // The Delete button of a tab-run's question: delete first, then answer.
-                            void chatLLM.confirmChapterDeletion(confirm).then(deleted => { if (deleted) handleSendMessage(undefined, answer) })
-                          } else handleSendMessage(undefined, answer)
-                        }}
-                      />
-                    )}
-
-                  </div>
-                  {(
-                    <span className="chat-message-info" style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
-                      <span>
-                        {getResponderName(msg)}
-                        {' • '}
-                        {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                      </span>
-                      {msg.role === 'user' && !steered && editingMessageId !== msg.id && !isStreaming && (
-                        <button
-                          onClick={() => {
-                            setEditingMessageId(msg.id)
-                            setEditingMessageText(msg.content)
-                          }}
-                          className="btn-icon"
-                          title={t.app.editMessage}
-                          type="button"
-                          style={{ padding: '0.1rem', background: 'transparent', border: 'none', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', opacity: 0.6 }}
-                          onMouseEnter={e => e.currentTarget.style.opacity = '1'}
-                          onMouseLeave={e => e.currentTarget.style.opacity = '0.6'}
-                        >
-                          <SquarePen size={12} />
-                        </button>
-                      )}
-                    </span>
-                  )}
-                </>
-              )}
-            </div>
-          )
-        })}
+      <div className="chat-messages" ref={messagesRef}>
+        {rows.map(({ key, msg, segment, steered }) => (
+          <ChatMessageRow
+            key={key}
+            msg={msg}
+            segment={segment}
+            steered={steered}
+            responderName={getResponderName(msg)}
+            isStreaming={isStreaming}
+            isEditing={editingMessageId === msg.id}
+            editingText={editingMessageId === msg.id ? editingMessageText : ''}
+            setEditingMessageId={setEditingMessageId}
+            setEditingMessageText={setEditingMessageText}
+            onResubmit={handleRowResubmit}
+            onRunAction={handleRunAction}
+            onAnswer={handleRowAnswer}
+          />
+        ))}
         {isStreaming && (
           <StreamingStatus
             waiting={waitingForFirstToken}
             reasoning={streamingReasoning}
-            waitingLabel={`${getProviderLabel(activeProvider)} ${t.app.waitingFirstToken}`}
-            label={`${getProviderLabel(activeProvider)} ${t.app.streamingChanges}`}
+            waitingLabel={`${providerDisplayName(activeProvider)} ${t.app.waitingFirstToken}`}
+            label={`${providerDisplayName(activeProvider)} ${t.app.streamingChanges}`}
           />
         )}
-        <div ref={chatEndRef} />
+        {/* Kept as the list's last flex item: the column's gap before it is the bottom spacing. */}
+        <div />
       </div>
 
       {errorMsg && (
@@ -529,24 +489,24 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               <Square size={16} fill="#ef4444" />
             </button>
           )}
-          {(
-            <button 
-              type="submit" 
-              className="btn-icon" 
-              title={t.app.sendInstruction}
-              disabled={!chatInput.trim() && uploadedImages.length === 0}
-              style={{ 
-                color: (chatInput.trim() || uploadedImages.length > 0) ? 'var(--accent)' : 'var(--text-muted)',
-                cursor: (chatInput.trim() || uploadedImages.length > 0) ? 'pointer' : 'default'
-              }}
-            >
-              <Send size={18} />
-            </button>
-          )}
+          <button 
+            type="submit" 
+            className="btn-icon" 
+            title={t.app.sendInstruction}
+            disabled={!chatInput.trim() && uploadedImages.length === 0}
+            style={{ 
+              color: (chatInput.trim() || uploadedImages.length > 0) ? 'var(--accent)' : 'var(--text-muted)',
+              cursor: (chatInput.trim() || uploadedImages.length > 0) ? 'pointer' : 'default'
+            }}
+          >
+            <Send size={18} />
+          </button>
         </div>
       </form>
     </section>
-
-    </>
   )
 }
+
+// memo() around a named declaration, not an inline function: the react-hooks
+// lint rules do not look inside a component written as memo(function …).
+export const ChatPanel = memo(ChatPanelImpl)

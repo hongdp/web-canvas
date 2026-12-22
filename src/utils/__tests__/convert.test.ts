@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   normalizeBrParagraphs,
+  unwrapLayoutTables,
   htmlToMarkdown,
   htmlToPlainText,
   markdownToHtml,
@@ -398,4 +399,125 @@ describe('normalizeBrParagraphs', () => {
     const out = normalizeBrParagraphs('<p><br>a<br>b<br></p>')
     expect(out).toBe('<p>a</p><p>b</p>')
   })
+
+  it('splits a long wall of lines into one paragraph per line', () => {
+    // 150 lines: jsdom's own Range work grows steeply with the line count.
+    const lines = Array.from({ length: 150 }, (_, i) => `line ${i + 1}`)
+    expect(normalizeBrParagraphs(`<p>${lines.join('<br>')}</p>`))
+      .toBe(lines.map(line => `<p>${line}</p>`).join(''))
+    // The same wall inside an inline wrapper: every paragraph keeps the wrapper.
+    expect(normalizeBrParagraphs(`<div><span>${lines.join('<br>')}</span></div>`))
+      .toBe(lines.map(line => `<p><span>${line}</span></p>`).join(''))
+  })
+
+  it('cuts at breaks nested at different inline depths, in document order', () => {
+    expect(normalizeBrParagraphs('<p><span><strong>a<br>b</strong>c<br>d</span>e<br>f</p>'))
+      .toBe('<p><span><strong>a</strong></span></p><p><span><strong>b</strong>c</span></p><p><span>d</span>e</p><p>f</p>')
+    // Empty groups between nested breaks never become paragraphs.
+    expect(normalizeBrParagraphs('<p><em>a<br></em><br><em><br>b</em><br>c</p>'))
+      .toBe('<p><em>a</em></p><p><em>b</em></p><p>c</p>')
+  })
+
+  it('leaves a break owned by a wrapper that is neither inline nor a block where it is', () => {
+    // <big> is not in the inline list, so its <br> is not a line break of the
+    // paragraph: it travels with its wrapper while the breaks around it cut.
+    expect(normalizeBrParagraphs('<p>a<br><big>x<br>y</big>b<br>c</p>'))
+      .toBe('<p>a</p><p><big>x<br>y</big>b</p><p>c</p>')
+  })
 })
+
+// ── Tables (docs/features/tables.md) ──────────────────────────────────────────
+describe('tables', () => {
+  const TABLE = '<table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p>fruit</p></td></tr></tbody></table>'
+
+  it('normalizeBrParagraphs splits a cell into paragraphs inside the cell', () => {
+    const html = normalizeBrParagraphs('<table><tbody><tr><td>a<br>b<br>c</td><td>d</td></tr></tbody></table>')
+    expect(html).toBe('<table><tbody><tr><td><p>a</p><p>b</p><p>c</p></td><td>d</td></tr></tbody></table>')
+  })
+
+  it('htmlToMarkdown writes a pipe table', () => {
+    expect(htmlToMarkdown(`<p>before</p>${TABLE}`)).toBe('before\n\n| name | kind |\n| --- | --- |\n| apple | fruit |')
+  })
+
+  it('htmlToMarkdown gives a table with no header row one, as markdown needs', () => {
+    expect(htmlToMarkdown('<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>'))
+      .toBe('| a | b |\n| --- | --- |\n| c | d |')
+  })
+
+  it('markdownToHtml reads a pipe table, cells as inline markdown', () => {
+    expect(markdownToHtml('intro\n\n| name | kind |\n| --- | :---: |\n| **apple** | <fruit> |\n\nafter'))
+      .toBe('<p>intro</p><table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p><strong>apple</strong></p></td><td><p>&lt;fruit&gt;</p></td></tr></tbody></table><p>after</p>')
+  })
+
+  it('markdownToHtml leaves pipe lines without a rule line as text', () => {
+    expect(markdownToHtml('| a | b |\n| c | d |')).toBe('<p>| a | b | | c | d |</p>')
+  })
+
+  it('htmlToPlainText reads a table as its rows', () => {
+    expect(htmlToPlainText(`${TABLE}<p>end</p>`)).toContain('| name | kind |\n| --- | --- |\n| apple | fruit |')
+  })
+  it('an export taken while a change is pending leaves out the rows it removes', () => {
+    const pending = '<table><tbody><tr><td><p>keep</p></td></tr><tr data-diff-row="delete" data-diff-id="d1"><td><p><del class="diff-deletion" data-diff-id="d1">old</del></p></td></tr></tbody></table>'
+    expect(htmlToMarkdown(pending)).toBe('| keep |\n| --- |')
+    expect(htmlToPlainText(pending).trim()).toBe('| keep |')
+  })
+})
+
+// ── unwrapLayoutTables ────────────────────────────────────────────────────────
+describe('unwrapLayoutTables', () => {
+  const long = '<p>' + 'The harbor was quiet that morning. '.repeat(12) + '</p>'
+
+  it('keeps a data table: columns of short cells', () => {
+    const table = '<table><tbody><tr><th>name</th><th>kind</th></tr><tr><td>apple</td><td>fruit</td></tr></tbody></table>'
+    expect(unwrapLayoutTables(table)).toBe(table)
+  })
+
+  it('takes apart a page laid out in nested tables, in reading order', () => {
+    const page = '<table><tbody><tr><td><table><tbody><tr><td>Mara</td><td>' + long +
+      '<p>Second paragraph.</p></td></tr></tbody></table></td></tr></tbody></table><p>after</p>'
+    expect(unwrapLayoutTables(page)).toBe('<p>Mara</p>' + long + '<p>Second paragraph.</p><p>after</p>')
+  })
+
+  it('takes apart a one-column table', () => {
+    expect(unwrapLayoutTables('<table><tr><td>one</td></tr><tr><td><p>two</p></td></tr></table>'))
+      .toBe('<p>one</p><p>two</p>')
+  })
+
+  it('takes apart a table whose cell holds many paragraphs', () => {
+    const cell = '<p>a</p><p>b</p><p>c</p><p>d</p>'
+    expect(unwrapLayoutTables(`<table><tr><td>by</td><td>${cell}</td></tr></table>`)).toBe(`<p>by</p>${cell}`)
+  })
+
+  it('does not count empty paragraphs as blocks', () => {
+    const table = '<table><tbody><tr><td><p></p><p></p><p></p><p></p><p>x</p></td><td>y</td></tr><tr><td>z</td><td>w</td></tr></tbody></table>'
+    expect(unwrapLayoutTables(table)).toBe(table)
+  })
+
+  it('keeps a data table that sits inside a layout table', () => {
+    const data = '<table><tbody><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></tbody></table>'
+    expect(unwrapLayoutTables(`<table><tbody><tr><td><p>intro</p>${data}</td></tr></tbody></table>`))
+      .toBe(`<p>intro</p>${data}`)
+  })
+
+  it('takes apart a one-row strip of cells', () => {
+    expect(unwrapLayoutTables('<table><tr><td>reply</td><td>quote</td><td>share</td></tr></table>'))
+      .toBe('<p>reply</p><p>quote</p><p>share</p>')
+  })
+
+  it("leaves the editor's own copy alone: one copied row or column stays a table", () => {
+    const row = '<table data-pm-slice="1 1 []"><tbody><tr><td><p>a</p></td><td><p>b</p></td></tr></tbody></table>'
+    const column = '<table data-pm-slice="1 1 []"><tbody><tr><td><p>a</p></td></tr><tr><td><p>b</p></td></tr></tbody></table>'
+    expect(unwrapLayoutTables(row)).toBe(row)
+    expect(unwrapLayoutTables(column)).toBe(column)
+  })
+
+  it('a page that only mentions data-pm-slice in its text is still taken apart', () => {
+    expect(unwrapLayoutTables('<table><tr><td>the attribute data-pm-slice="1 1 []" marks a copy</td></tr></table>'))
+      .toBe('<p>the attribute data-pm-slice="1 1 []" marks a copy</p>')
+  })
+
+  it('leaves HTML without tables untouched', () => {
+    expect(unwrapLayoutTables('<p>plain</p>')).toBe('<p>plain</p>')
+  })
+})
+

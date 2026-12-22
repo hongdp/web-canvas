@@ -9,7 +9,6 @@ text again.
 """
 
 import html as html_lib
-import re
 from typing import Any, Dict, List, Optional, Union
 from urllib.parse import urlparse
 
@@ -20,8 +19,9 @@ from wc_text.text import is_blank_content, strip_blank_paragraphs
 
 from ..registry import Tool
 from ..types import ToolContext, result
-from .document_writes import _claim_new_chapter, commit_doc, doc_state, edited_meanwhile, resolve_target, review_phrase, touch, user_edited
-from .paragraph_moves import _insert_edit, _number, _text
+from .book_reads import _parse_range
+from .chapter_state import claim_new_chapter, commit_doc, doc_state, edited_meanwhile, position_as_seen, resolve_target, review_phrase, touch, user_edited
+from .paragraph_moves import _ATTACHMENT_IMAGE, _insert_edit, _text, image_block, placement_args
 from .plan import PLAN_DONE_PARAMETER, plan_done_arg, with_plan_done
 
 #: Characters of page text one web_save may write (a long chapter is ~30k).
@@ -32,7 +32,6 @@ WEB_SAVE_IMAGES = 150
 MAX_SAVE_URLS = 20
 #: Characters one attachment snapshot may hold (an upload's limit is far larger; this is one call's).
 WEB_ATTACHMENT_CAP = 1_000_000
-_IMAGE_MARKER = re.compile(r"^\[image (\d+)(?::[^\]]*)?\]$")
 
 
 def _fail(text: str, retryable: bool = True) -> Dict[str, Any]:
@@ -40,7 +39,6 @@ def _fail(text: str, retryable: bool = True) -> Dict[str, Any]:
 
 
 def _parse(raw: Optional[Dict[str, Any]]) -> Union[Dict[str, Any], str]:
-    from .book_reads import _parse_range
     if raw is None:
         return "its arguments could not be parsed"
     urls = [js_trim(u) for u in raw.get("urls") if isinstance(u, str) and js_trim(u)] if isinstance(raw.get("urls"), list) else []
@@ -66,14 +64,10 @@ def _parse(raw: Optional[Dict[str, Any]]) -> Union[Dict[str, Any], str]:
     to = raw.get("to_chapter")
     if new_title and to is not None and js_trim(str(to)):
         return "give to_chapter or new_chapter, not both"
-    after = raw.get("after_paragraph")
-    after_n = None if after is None or (isinstance(after, str) and not js_trim(after)) else _number(after)
-    if after is not None and after_n is None and not (isinstance(after, str) and not js_trim(after)):
-        return "after_paragraph must be a ¶ number (0 = at the start)"
-    after_chapter = raw.get("after_chapter")
-    after_chapter_n = None if after_chapter is None else _number(after_chapter)
-    if after_chapter is not None and after_chapter_n is None:
-        return "after_chapter must be a chapter's position in the CHAPTER INDEX (0 = before the first)"
+    placement = placement_args(raw)
+    if isinstance(placement, str):
+        return placement
+    after_n, after_chapter_n = placement
     return {"into": "chapter", "url": url, "range": rng, "newChapter": new_title, "to": to if not new_title else None,
             "after": after_n, "afterStartsWith": _text(raw.get("after_starts_with")), "afterChapter": after_chapter_n,
             "images": raw.get("images") is not False, "source": raw.get("source_link") is not False, "planDone": plan_done_arg(raw)}
@@ -83,11 +77,11 @@ def page_html(paragraphs: List[str], images: Dict[int, Dict[str, Any]], url: str
     """The page's paragraphs as chapter HTML: "# x" a heading, "[image n]" its picture (dropped when not fetched)."""
     out: List[str] = []
     for p in paragraphs:
-        m = _IMAGE_MARKER.match(p)
+        m = _ATTACHMENT_IMAGE.match(p)
         if m:
             img = images.get(int(m.group(1)))
             if img and img.get("dataUrl"):
-                out.append(f'<p><img src="{html_lib.escape(img["dataUrl"], quote=True)}" alt="{html_lib.escape(img.get("alt") or "", quote=True)}"></p>')
+                out.append(image_block(img))
             continue
         if p.startswith("# "):
             out.append(f"<h2>{html_lib.escape(p[2:].strip(), quote=False)}</h2>")
@@ -115,7 +109,7 @@ def snapshot_text(pages: List[Dict[str, Any]], numbers: Optional[List[Dict[int, 
         out.append(js_trim(page.get("title") or "") or page["url"])
         out.append(f"Source: {page['url']}")
         for p in page["paragraphs"]:
-            m = _IMAGE_MARKER.match(p)
+            m = _ATTACHMENT_IMAGE.match(p)
             if m and numbers is not None:
                 alt = p[m.end(1):-1].lstrip(":").strip()
                 n = numbers[i].get(int(m.group(1)))
@@ -132,7 +126,7 @@ async def _page_pictures(ctx: ToolContext, pages: List[Dict[str, Any]]) -> Any:
     missed = 0
     for page in pages:
         mapping: Dict[int, int] = {}
-        wanted = [int(m.group(1)) for p in page["paragraphs"] if (m := _IMAGE_MARKER.match(p))]
+        wanted = [int(m.group(1)) for p in page["paragraphs"] if (m := _ATTACHMENT_IMAGE.match(p))]
         room = WEB_ATTACHMENT_IMAGES - len(kept)
         missed += max(0, len(wanted) - room)
         wanted = wanted[:max(0, room)]
@@ -257,7 +251,7 @@ async def _write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     if first > len(paragraphs) or first > last:
         return _fail(f"the page has {len(paragraphs)} paragraphs; ¶{first}–{last} is not among them. Nothing was saved.")
     chosen = paragraphs[first - 1:last]
-    text_chars = sum(len(p) for p in chosen if not _IMAGE_MARKER.match(p))
+    text_chars = sum(len(p) for p in chosen if not _ATTACHMENT_IMAGE.match(p))
     if text_chars > WEB_SAVE_CAP:
         return _fail(f"¶{first}–{last} is {text_chars} characters, more than one web_save writes ({WEB_SAVE_CAP}); save it in parts with paragraphs.")
     title = args["newChapter"] or (None if args["to"] is not None else js_trim(page.get("title") or "") or (urlparse(page["url"]).hostname or "Web page"))
@@ -271,7 +265,6 @@ async def _write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
             return _fail(dest_ref)
         if dest_ref["isStart"] and ctx.run.selection_attempted:
             return _fail(f"{cite_chapter(dest_ref)} has a selection rewrite in this turn; save the page elsewhere.")
-        await ctx.document.ensure_loaded([dest_ref["id"]])
         if user_edited(ctx, dest_ref["id"]):
             return edited_meanwhile(ctx, dest_ref)
         dest_state = doc_state(ctx, dest_ref)
@@ -288,7 +281,7 @@ async def _write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
             return _fail(f'A chapter titled "{title}" already exists and has text; give new_chapter a title no chapter has, or name it with to_chapter.')
 
     # The pictures the chosen paragraphs show, fetched like web_images.
-    wanted = [int(m.group(1)) for p in chosen if (m := _IMAGE_MARKER.match(p))]
+    wanted = [int(m.group(1)) for p in chosen if (m := _ATTACHMENT_IMAGE.match(p))]
     fetched: Dict[int, Dict[str, Any]] = {}
     image_note = ""
     if wanted and args["images"]:
@@ -311,11 +304,11 @@ async def _write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     host = urlparse(page["url"]).hostname or page["url"]
 
     if dest_ref is None:
-        dest_ref = _claim_new_chapter(title, ctx)
+        dest_ref = claim_new_chapter(title, ctx)
         if isinstance(dest_ref, str):
             return _fail(dest_ref)
         if args["afterChapter"] is not None:
-            ctx.document.move(dest_ref["id"], args["afterChapter"])
+            ctx.document.move(dest_ref["id"], position_as_seen(args["afterChapter"], ctx))
         number = next(i for i, c in enumerate(ctx.document.chapters()) if c["id"] == dest_ref["id"]) + 1
         dest_ref = {**dest_ref, "number": number}
         dest_state = doc_state(ctx, dest_ref)
@@ -337,6 +330,8 @@ async def _write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
         kind = "edits"
     dest_state.dirty = True
     commit_doc(ctx, dest_ref, dest_state)
+    if kind != "created":
+        ctx.run.opaque_writes.add(dest_ref["id"])
     touch(ctx, dest_ref, kind, 1, 0)
     pictures = f", {got} image(s)" if got else ""
     return result(True, f"Saved {span} of {page['url']} ({len(chosen)} paragraph(s), {text_chars} characters{pictures}, exactly as the page has it) to {where}. "

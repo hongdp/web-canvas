@@ -66,15 +66,23 @@ sleep 1
 
 # 3. Determine configuration
 STORAGE_DIR=""
-HOST="--host"
+# Problem: --no-host used to pass no host flag at all, and the server still
+#   listened on every interface while this script printed "localhost only".
+# Root cause: vite.config.ts sets server.host: true, and a host that is left
+#   out does not override it.
+# Fix: "localhost only" NAMES the loopback address, which does override it.
+HOST_ARGS=(--host)
+LOCAL_ONLY=false
 DAEMON=false
 
-# Load default storage directory from .env if it exists
-if [ -f .env ]; then
-  ENV_DIR=$(grep -E "^VITE_STORAGE_DIR=" .env | cut -d'=' -f2-)
-  if [ -n "$ENV_DIR" ]; then
-    STORAGE_DIR="$ENV_DIR"
-  fi
+# The default storage directory: what scripts/start-server.js would pick
+# without --storage-dir, read by the same Vite loadEnv (the shell's
+# VITE_STORAGE_DIR, then .env.development.local, .env.development, .env.local,
+# .env; dotenv quoting). Reading the files here with another parser would let
+# the two disagree, and the --storage-dir passed below outranks them all.
+ENV_DIR=$(node --input-type=module -e "import { loadEnv } from 'vite'; process.stdout.write(loadEnv('development', process.cwd(), 'VITE_STORAGE_DIR').VITE_STORAGE_DIR ?? '')" 2>/dev/null) || ENV_DIR=""
+if [ -n "$ENV_DIR" ]; then
+  STORAGE_DIR="$ENV_DIR"
 fi
 
 # Parse options
@@ -85,11 +93,13 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --no-host)
-      HOST=""
+      HOST_ARGS=(--host 127.0.0.1)
+      LOCAL_ONLY=true
       shift
       ;;
     --host)
-      HOST="--host"
+      HOST_ARGS=(--host)
+      LOCAL_ONLY=false
       shift
       ;;
     -d|--daemon)
@@ -109,20 +119,16 @@ if [ -z "$STORAGE_DIR" ]; then
 fi
 
 echo "Storage Directory: $STORAGE_DIR"
-if [ -n "$HOST" ]; then
-  echo "Exposing server to local network: Yes"
-else
+if [ "$LOCAL_ONLY" = true ]; then
   echo "Exposing server to local network: No (localhost only)"
+else
+  echo "Exposing server to local network: Yes"
 fi
 echo "=================================================="
 
 if [ "$DAEMON" = true ]; then
   echo "Starting servers in the background (persistent)..."
-  if [ -n "$HOST" ]; then
-    nohup npm run dev -- --storage-dir "$STORAGE_DIR" --host < /dev/null > "$LOG_FILE" 2>&1 &
-  else
-    nohup npm run dev -- --storage-dir "$STORAGE_DIR" < /dev/null > "$LOG_FILE" 2>&1 &
-  fi
+  nohup npm run dev -- --storage-dir "$STORAGE_DIR" "${HOST_ARGS[@]}" < /dev/null > "$LOG_FILE" 2>&1 &
   DAEMON_PID=$!
   disown $DAEMON_PID
   
@@ -141,9 +147,5 @@ else
   echo "Starting servers in foreground (session dependent)..."
   echo "Press Ctrl+C to stop the servers."
   echo "--------------------------------------------------"
-  if [ -n "$HOST" ]; then
-    exec npm run dev -- --storage-dir "$STORAGE_DIR" --host
-  else
-    exec npm run dev -- --storage-dir "$STORAGE_DIR"
-  fi
+  exec npm run dev -- --storage-dir "$STORAGE_DIR" "${HOST_ARGS[@]}"
 fi

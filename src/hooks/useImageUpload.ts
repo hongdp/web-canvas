@@ -1,6 +1,90 @@
 import { useState, useRef, useCallback } from 'react'
 import { convertBlobUrlToDataUrl, convertGifToJpegIfNeeded } from '../utils/text'
 
+/** What the clipboard API hands over, as far as this module reads it (a `ClipboardItem` fits). */
+export interface ClipboardImageSource {
+  readonly types: readonly string[]
+  getType(type: string): Promise<Blob>
+}
+
+/** How one caller words its console warnings: where the read came from, and what the fetched image is called. */
+export interface ClipboardWarnings {
+  source: string
+  image: string
+}
+
+const INLINE_PASTE_WARNINGS: ClipboardWarnings = { source: 'inline paste fallback', image: 'inline' }
+const CLIPBOARD_BUTTON_WARNINGS: ClipboardWarnings = { source: 'clipboard', image: 'clipboard' }
+
+/**
+ * The images on the clipboard, as files named `<namePrefix>.<ext>`: every
+ * image/* type of each item, and — only while no file has been found yet,
+ * counted across the items — the <img> tags of an item's text/html (data:,
+ * blob: and http sources). A type or a page that cannot be read is warned
+ * about and skipped.
+ */
+export async function imageFilesFromClipboardItems(
+  items: readonly ClipboardImageSource[],
+  namePrefix: string,
+  warnings: ClipboardWarnings
+): Promise<File[]> {
+  const files: File[] = []
+  for (const item of items) {
+    // Direct image types
+    for (const type of item.types) {
+      if (type.startsWith('image/')) {
+        try {
+          const blob = await item.getType(type)
+          const file = new File([blob], `${namePrefix}.${type.split('/')[1] || 'png'}`, { type })
+          files.push(file)
+        } catch (getTypeErr) {
+          console.warn(`Failed to read type ${type} from ${warnings.source}:`, getTypeErr)
+        }
+      }
+    }
+
+    // Fallback: HTML content image tags
+    if (files.length === 0 && item.types.includes('text/html')) {
+      try {
+        const blob = await item.getType('text/html')
+        const htmlText = await blob.text()
+        const parser = new DOMParser()
+        const doc = parser.parseFromString(htmlText, 'text/html')
+        const imgs = Array.from(doc.getElementsByTagName('img'))
+        for (const img of imgs) {
+          const src = img.src
+          if (src) {
+            if (src.startsWith('data:')) {
+              const res = await fetch(src)
+              const resBlob = await res.blob()
+              const file = new File([resBlob], `${namePrefix}.png`, { type: resBlob.type })
+              files.push(file)
+            } else if (src.startsWith('blob:')) {
+              const dataUrl = await convertBlobUrlToDataUrl(src)
+              const res = await fetch(dataUrl)
+              const resBlob = await res.blob()
+              const file = new File([resBlob], `${namePrefix}.png`, { type: resBlob.type })
+              files.push(file)
+            } else if (src.startsWith('http')) {
+              try {
+                const res = await fetch(src, { mode: 'cors' })
+                const resBlob = await res.blob()
+                const file = new File([resBlob], `${namePrefix}.png`, { type: resBlob.type })
+                files.push(file)
+              } catch (fetchErr) {
+                console.warn(`Failed to fetch external ${warnings.image} image:`, fetchErr)
+              }
+            }
+          }
+        }
+      } catch (htmlErr) {
+        console.warn(`Failed to parse HTML from ${warnings.source}:`, htmlErr)
+      }
+    }
+  }
+  return files
+}
+
 export function useImageUpload() {
   const [uploadedImages, setUploadedImages] = useState<string[]>([])
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -111,60 +195,7 @@ export function useImageUpload() {
     // Fallback for browsers that trigger paste event but do not expose inline clipboardData files
     try {
       if (navigator.clipboard && navigator.clipboard.read) {
-        const clipboardItems = await navigator.clipboard.read()
-        const clipFiles: File[] = []
-        for (const item of clipboardItems) {
-          // Direct image types
-          for (const type of item.types) {
-            if (type.startsWith('image/')) {
-              try {
-                const blob = await item.getType(type)
-                const file = new File([blob], `pasted-image.${type.split('/')[1] || 'png'}`, { type })
-                clipFiles.push(file)
-              } catch (getTypeErr) {
-                console.warn(`Failed to read type ${type} from inline paste fallback:`, getTypeErr)
-              }
-            }
-          }
-          // Fallback html image tags
-          if (clipFiles.length === 0 && item.types.includes('text/html')) {
-            try {
-              const blob = await item.getType('text/html')
-              const htmlText = await blob.text()
-              const parser = new DOMParser()
-              const doc = parser.parseFromString(htmlText, 'text/html')
-              const imgs = Array.from(doc.getElementsByTagName('img'))
-              for (const img of imgs) {
-                const src = img.src
-                if (src) {
-                  if (src.startsWith('data:')) {
-                    const res = await fetch(src)
-                    const resBlob = await res.blob()
-                    const file = new File([resBlob], 'pasted-image.png', { type: resBlob.type })
-                    clipFiles.push(file)
-                  } else if (src.startsWith('blob:')) {
-                    const dataUrl = await convertBlobUrlToDataUrl(src)
-                    const res = await fetch(dataUrl)
-                    const resBlob = await res.blob()
-                    const file = new File([resBlob], 'pasted-image.png', { type: resBlob.type })
-                    clipFiles.push(file)
-                  } else if (src.startsWith('http')) {
-                    try {
-                      const res = await fetch(src, { mode: 'cors' })
-                      const resBlob = await res.blob()
-                      const file = new File([resBlob], 'pasted-image.png', { type: resBlob.type })
-                      clipFiles.push(file)
-                    } catch (fetchErr) {
-                      console.warn('Failed to fetch external inline image:', fetchErr)
-                    }
-                  }
-                }
-              }
-            } catch (htmlErr) {
-              console.warn('Failed to parse HTML from inline paste fallback:', htmlErr)
-            }
-          }
-        }
+        const clipFiles = await imageFilesFromClipboardItems(await navigator.clipboard.read(), 'pasted-image', INLINE_PASTE_WARNINGS)
         if (clipFiles.length > 0) {
           e.preventDefault()
           processFiles(clipFiles)
@@ -198,63 +229,8 @@ export function useImageUpload() {
         return
       }
       
-      const clipboardItems = await navigator.clipboard.read()
-      const files: File[] = []
-      
-      for (const item of clipboardItems) {
-        // Direct image types
-        for (const type of item.types) {
-          if (type.startsWith('image/')) {
-            try {
-              const blob = await item.getType(type)
-              const file = new File([blob], `clipboard-image.${type.split('/')[1] || 'png'}`, { type })
-              files.push(file)
-            } catch (getTypeErr) {
-              console.warn(`Failed to read type ${type} from clipboard:`, getTypeErr)
-            }
-          }
-        }
+      const files = await imageFilesFromClipboardItems(await navigator.clipboard.read(), 'clipboard-image', CLIPBOARD_BUTTON_WARNINGS)
 
-        // Fallback: HTML content image tags
-        if (files.length === 0 && item.types.includes('text/html')) {
-          try {
-            const blob = await item.getType('text/html')
-            const htmlText = await blob.text()
-            const parser = new DOMParser()
-            const doc = parser.parseFromString(htmlText, 'text/html')
-            const imgs = Array.from(doc.getElementsByTagName('img'))
-            for (const img of imgs) {
-              const src = img.src
-              if (src) {
-                if (src.startsWith('data:')) {
-                  const res = await fetch(src)
-                  const resBlob = await res.blob()
-                  const file = new File([resBlob], 'clipboard-image.png', { type: resBlob.type })
-                  files.push(file)
-                } else if (src.startsWith('blob:')) {
-                  const dataUrl = await convertBlobUrlToDataUrl(src)
-                  const res = await fetch(dataUrl)
-                  const resBlob = await res.blob()
-                  const file = new File([resBlob], 'clipboard-image.png', { type: resBlob.type })
-                  files.push(file)
-                } else if (src.startsWith('http')) {
-                  try {
-                    const res = await fetch(src, { mode: 'cors' })
-                    const resBlob = await res.blob()
-                    const file = new File([resBlob], 'clipboard-image.png', { type: resBlob.type })
-                    files.push(file)
-                  } catch (fetchErr) {
-                    console.warn('Failed to fetch external clipboard image:', fetchErr)
-                  }
-                }
-              }
-            }
-          } catch (htmlErr) {
-            console.warn('Failed to parse HTML from clipboard:', htmlErr)
-          }
-        }
-      }
-      
       if (files.length > 0) {
         processFiles(files)
       } else {

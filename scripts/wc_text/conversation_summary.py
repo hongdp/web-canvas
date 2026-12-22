@@ -1,4 +1,4 @@
-"""Port of src/utils/conversationSummary.ts — the conversation past the window, summarized."""
+"""The conversation past the window, summarized (Python-owned; formerly src/utils/conversationSummary.ts)."""
 import re
 from typing import Any, Dict, List, Optional
 

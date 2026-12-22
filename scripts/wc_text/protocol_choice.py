@@ -2,7 +2,7 @@
 from typing import Optional
 
 COARSE_TOOL_STREAMING = {"grok", "gemini"}
-NEEDS_TOOLS = {"ollama", "runpod"}
+NEEDS_TOOLS = {"ollama", "runpod", "fireworks"}
 
 
 def resolve_document_protocol(provider: str, protocol: Optional[str]) -> str:

@@ -5,9 +5,9 @@
  *   reload (plain useState), and the chapters sidebar was not adjustable at
  *   all — while chapter summaries, which people actually read, were squeezed
  *   into it at 0.72rem.
- * Fix: one tiny helper both panels (and the overview drawer) share. Clamping
- *   on LOAD matters as much as on save: a stored size from a larger monitor,
- *   or a corrupted value, must not produce a panel wider than the window.
+ * Fix: one tiny helper both panels share. Clamping on LOAD matters as much
+ *   as on save: a stored size from a larger monitor, or a corrupted value,
+ *   must not produce a panel wider than the window.
  */
 
 export interface SizeBounds {

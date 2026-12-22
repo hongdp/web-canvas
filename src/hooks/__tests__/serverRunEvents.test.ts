@@ -6,7 +6,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import type { ChatMessage } from '../../types/chat'
 import type { ServerRunSummary } from '../../services/serverRuns'
-import { applyRunEvent, ensureRunMessages, bubbleOf, bubbleStillWaiting, KEPT_DRAFT_NOTE, runUsageDelta, type RunLive } from '../chat/serverRunEvents'
+import { applyRunEvent, ensureRunMessages, bubbleOf, bubbleStillWaiting, KEPT_DRAFT_NOTE, runUsageDelta, turnSpentSelection, type RunLive } from '../chat/serverRunEvents'
 import { applyBookEvent, connectBookEvents } from '../../store/bookEvents'
 import { onRunCatchUp, onRunEvent } from '../../store/runEvents'
 import { ASSISTANT_PLACEHOLDER } from '../chat/streamHandlers'
@@ -54,6 +54,58 @@ describe('applyRunEvent', () => {
     expect(bubble.content).not.toContain('<canvas>')
   })
 
+  // The hook writes the store only when the array changed: one write per
+  // delta of a whole-chapter stream re-rendered the app for an unchanged bubble.
+  it('hands back the same messages for a delta or progress line that changes nothing on the bubble', () => {
+    const live = new Map<string, RunLive>()
+    let out = applyRunEvent(base, { type: 'run', kind: 'started', runId: 'run-1', run: run() }, live)
+    const opened = applyRunEvent(out, { type: 'run', kind: 'delta', runId: 'run-1', text: '好的，开始写。\n<canvas><p>正' }, live)
+    expect(opened).not.toBe(out)
+    // Inside the open document block: the raw text grows, the bubble does not.
+    const inside = applyRunEvent(opened, { type: 'run', kind: 'delta', runId: 'run-1', text: '文</p><p>正文' }, live)
+    expect(inside).toBe(opened)
+    expect(live.get('run-1')?.text).toBe('好的，开始写。\n<canvas><p>正文</p><p>正文')
+    // The same progress line again changes nothing either; a new one does.
+    out = applyRunEvent(inside, { type: 'run', kind: 'progress', runId: 'run-1', line: '✍️ #2 "第二章" … 120 chars' }, live)
+    expect(out).not.toBe(inside)
+    expect(applyRunEvent(out, { type: 'run', kind: 'progress', runId: 'run-1', line: '✍️ #2 "第二章" … 120 chars' }, live)).toBe(out)
+    expect(out[1].content).toBe('（前言）\n\n好的，开始写。\n\n✍️ #2 "第二章" … 120 chars')
+  })
+
+  it('hands back new messages when a delta changes the chat text, and at every started and step event', () => {
+    const live = new Map<string, RunLive>()
+    const started = applyRunEvent(base, { type: 'run', kind: 'started', runId: 'run-1', run: run() }, live)
+    expect(started).not.toBe(base)
+    const first = applyRunEvent(started, { type: 'run', kind: 'delta', runId: 'run-1', text: 'Reading' }, live)
+    const second = applyRunEvent(first, { type: 'run', kind: 'delta', runId: 'run-1', text: '.' }, live)
+    expect(second).not.toBe(first)
+    expect(second[1]).not.toBe(first[1])
+    expect(second[0]).toBe(first[0])
+    expect(second[1].agent?.live).toBe('Reading.')
+    const record = { status: 'running' as const, steps: 1, trace: [], touched: [], timeline: [] }
+    const step = applyRunEvent(second, { type: 'run', kind: 'step', runId: 'run-1', record }, live)
+    expect(step).not.toBe(second)
+    // The same record again is still the server's word: the bubble is replaced, never compared.
+    expect(applyRunEvent(step, { type: 'run', kind: 'step', runId: 'run-1', record }, live)).not.toBe(step)
+    expect(applyRunEvent(step, { type: 'run', kind: 'started', runId: 'run-1', run: run() }, live)).not.toBe(step)
+  })
+
+  it('repaints when only the live line or only the text is out of date', () => {
+    const live = new Map<string, RunLive>()
+    const started = applyRunEvent(base, { type: 'run', kind: 'started', runId: 'run-1', run: run({ record: { status: 'running', steps: 0, trace: [], touched: [], timeline: [] } }) }, live)
+    // The retry notice replaced the text; the next step's first delta opens a document block.
+    const retrying = applyRunEvent(started, { type: 'run', kind: 'corrective', runId: 'run-1', failure: 'malformed', attempt: 1, max: 3 }, live)
+    const writing = applyRunEvent(retrying, { type: 'run', kind: 'delta', runId: 'run-1', text: '<canvas><p>正' }, live)
+    expect(writing).not.toBe(retrying)
+    expect(writing[1].content).toBe('Updating document...')
+    // A live line left on the record, with the text already what it should be.
+    const stale = writing.map(m => m.id === 'a1' ? { ...m, agent: { ...m.agent!, live: '好的，开始写。' } } : m)
+    const cleared = applyRunEvent(stale, { type: 'run', kind: 'delta', runId: 'run-1', text: '文</p>' }, live)
+    expect(cleared).not.toBe(stale)
+    expect(cleared[1].agent?.live).toBeUndefined()
+    expect(cleared[1].content).toBe('Updating document...')
+  })
+
   it('replaces the bubble\'s record at each step boundary and clears the live text', () => {
     const live = new Map<string, RunLive>()
     let out = applyRunEvent(base, { type: 'run', kind: 'started', runId: 'run-1', run: run() }, live)
@@ -82,6 +134,21 @@ describe('applyRunEvent', () => {
     expect(out[1].reasoningItems).toHaveLength(1)
     expect(bubbleStillWaiting(out[1])).toBe(false)
     expect(live.has('run-1')).toBe(false)
+  })
+
+  it('preserves pre-step progress when a synthetic started arrives after SSE progress, and clears it on step_started', () => {
+    const live = new Map<string, RunLive>()
+    // SSE `started` + `progress` arrive while POST /runs is still resolving.
+    let out = applyRunEvent(base, { type: 'run', kind: 'started', runId: 'run-1', run: run({ record: { status: 'running', steps: 0, trace: [], touched: [], timeline: [] } }) }, live)
+    out = applyRunEvent(out, { type: 'run', kind: 'progress', runId: 'run-1', line: '📝 Summarizing earlier conversation…' }, live)
+    expect(out[1].content).toBe('📝 Summarizing earlier conversation…')
+    // Synthetic `started` from POST /runs response must not wipe the live progress line.
+    out = applyRunEvent(out, { type: 'run', kind: 'started', runId: 'run-1', run: run({ record: { status: 'running', steps: 0, trace: [], touched: [], timeline: [] } }) }, live)
+    expect(out[1].content).toBe('📝 Summarizing earlier conversation…')
+    expect(out[1].agent?.live).toBe('📝 Summarizing earlier conversation…')
+    // Once step 1 actually begins, step_started clears the pre-step live entry without touching the bubble.
+    expect(applyRunEvent(out, { type: 'run', kind: 'step_started', runId: 'run-1' }, live)).toBe(out)
+    expect(live.get('run-1')).toEqual({ text: '', progress: null })
   })
 
   it('says the draft was kept when this tab stopped the run and kept it', () => {
@@ -153,6 +220,9 @@ describe('the book event stream', () => {
     expect(catchUps).toBe(3)
     expect(sources[1].readyState).toBe(2)
     off()
+    // The two resyncs asked for above run one after the other: let the second
+    // finish on the stubbed fetch before the stub goes.
+    await vi.advanceTimersByTimeAsync(0)
     vi.unstubAllGlobals()
     vi.useRealTimers()
   })
@@ -190,5 +260,28 @@ describe('a pin set in another tab', () => {
     expect(docs.find(d => d.id === 'd2')?.content).toBe('<p>卡</p>')
     expect(docs.find(d => d.id === 'd1')?.pinned ?? false).toBe(false)
     expect(fetchFn).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('turnSpentSelection: did the turn rewrite the selection it was sent with', () => {
+  const touched = (documentId: string, kind: 'edits' | 'rewrite' | 'selection' | 'created' | 'polished' | 'renamed') =>
+    ({ status: 'done' as const, steps: 1, trace: [], touched: [{ documentId, titleAtRun: '第一章', kind, changes: 1, failed: 0 }], timeline: [] })
+
+  it('is spent by a selection write', () => {
+    expect(turnSpentSelection(touched('doc-1', 'selection'), 'doc-1')).toBe(true)
+  })
+
+  it('is spent by a whole rewrite or polish of its chapter, which may hide the selection write in the record', () => {
+    expect(turnSpentSelection(touched('doc-1', 'rewrite'), 'doc-1')).toBe(true)
+    expect(turnSpentSelection(touched('doc-1', 'polished'), 'doc-1')).toBe(true)
+  })
+
+  it('is kept by a turn that wrote nothing, edited around it, or wrote other chapters', () => {
+    expect(turnSpentSelection(undefined, 'doc-1')).toBe(false)
+    expect(turnSpentSelection({ status: 'done', steps: 1, trace: [], touched: [], timeline: [] }, 'doc-1')).toBe(false)
+    expect(turnSpentSelection(touched('doc-1', 'edits'), 'doc-1')).toBe(false)
+    expect(turnSpentSelection(touched('doc-1', 'renamed'), 'doc-1')).toBe(false)
+    expect(turnSpentSelection(touched('doc-2', 'rewrite'), 'doc-1')).toBe(false)
+    expect(turnSpentSelection(touched('doc-3', 'created'), 'doc-1')).toBe(false)
   })
 })

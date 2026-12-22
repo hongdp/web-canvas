@@ -10,6 +10,8 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+# Coverage report (npm run test:coverage)
+/coverage/
 # local env files
 .env
 .env.*

@@ -1,18 +1,14 @@
 /**
- * Pure pieces of the chat streaming pipeline: the incremental tag splitter
- * run on every chunk, and the no-action-retry constants + completion-warning
- * builder used by onDone. Nothing here touches the editor, hook refs, or the
- * store — the ref-coupled parts (live previews, editor transactions, the
- * retry re-dispatch) stay in useChatLLM.
+ * Pure pieces of the chat streaming pipeline. The tab runs the incremental
+ * tag splitter (`splitStreamingResponse`: a run bubble's live text, see
+ * chat/serverRunEvents), the bubble notices and the selection lookup
+ * (`relocateResumedSelection`, `clampSelectionRange`). The splitter and the
+ * notices are mirrored by scripts/wc_text/stream_handlers.py, which also holds
+ * the server loop's own notes and completion warnings. Nothing here reads the
+ * store; the editor and the hook's refs come in as arguments.
  */
 import { stripDocStatus, chapterAttribute, newChapterAttribute } from '../../utils/text'
 
-// Recovery rounds per turn when the model answers a write request without any
-// action tag (nothing reaches the document). Measured against grok-4.5 on a
-// real chapter-rewrite request (n=8, 2026-07-25): 0 retries → 2/8 turns
-// produced content, 1 → 4/8, 2 → 7/8, 3 → 8/8. Failures are independent
-// re-rolls, not a stuck state, and a failed round costs ~25 output tokens, so
-// three is the point where the curve flattens.
 /**
  * Bubble text between "the turn started" and the first token. Shared so the
  * chat panel can recognise the wait and show it as such, rather than showing a
@@ -45,15 +41,6 @@ export const isUnfinishedBubble = (content: string): boolean =>
 export const REASONING_TAIL_CHARS = 240
 /** Minimum gap between reasoning repaints — deltas arrive far faster. */
 export const REASONING_PAINT_MS = 250
-
-export const MAX_NO_ACTION_RETRIES = 3
-export const NO_ACTION_RETRY_INSTRUCTION = `Your previous reply did not follow the output protocol, so NOTHING reached the document — the user saw only your message.
-
-Redo this turn. Exactly one of these two shapes is acceptable:
-- You are changing the document: emit the change inside <canvas>, <edit> or <selection_replace>, with the full content (no summaries, no "as above"), and end with <doc_status>updated</doc_status>.
-- You are NOT changing the document: answer normally, say what you need from the user, and end with <doc_status>unchanged</doc_status>. This is a perfectly good answer — but you may not say or imply that you edited anything.
-
-The <doc_status> line is required either way, and it must match what you actually emitted.`
 
 /** How a partially-streamed response splits into chat text vs. document markup. */
 export interface StreamingSplit {
@@ -161,9 +148,9 @@ export function collectTextSpans(doc: {
  * Module-level, taking the refs as arguments, deliberately: a useCallback here
  * would capture them and destabilise the streaming callbacks, whose identity
  * has to stay fixed (see the timeout note in CLAUDE.md — an unstable callback
- * in effect deps is how the test runner wedges). It is shared by all three
- * callers — tool-call preview, markup preview, and the final apply — because
- * the markup one was MISSING it, so after a refresh `selectionRange` stayed
+ * in effect deps is how the test runner wedges). Its one caller is the
+ * selection preview in useChatLLM (`previewSelection`), which calls it on
+ * every preview event: without it, after a refresh `selectionRange` stayed
  * null and the live preview was skipped for the whole turn.
  */
 export function relocateResumedSelection(
@@ -265,64 +252,3 @@ export function splitStreamingResponse(raw: string): StreamingSplit {
 
   return { chatText: stripDocStatus(chatText), canvasText, canvasChapter, canvasNewChapter, selectionReplaceText, isSelectionEdit }
 }
-
-/**
- * Assemble the user-facing warning suffix appended to the assistant bubble
- * after a completed stream. Order is deliberate: destructive-replacement
- * guards first, then skipped edits, then the exhausted no-action retries,
- * then the informational image-restore note.
- */
-export function buildCompletionWarnings(params: {
-  canvasIssue: 'truncated' | 'elided' | null
-  editFailedCount: number
-  /** All no-action retries used and the last reply still had no tags. */
-  exhaustedNoActionRetries: boolean
-  /** A finished selection edit had nowhere valid left to land. */
-  selectionGone?: boolean
-  /** The reply produced no usable document update and cannot be retried. */
-  unretriableFailedUpdate?: boolean
-  /** A document tool was called but its arguments yielded nothing to apply. */
-  toolCallProducedNothing?: boolean
-  /** Document-markup regions no channel could take, dropped from the bubble. */
-  strayMarkup?: number
-  reinsertedImages: number
-}): string {
-  const { canvasIssue, editFailedCount, exhaustedNoActionRetries, selectionGone, unretriableFailedUpdate, toolCallProducedNothing, strayMarkup, reinsertedImages } = params
-
-  let warningNote = canvasIssue === 'truncated'
-    ? '\n\n⚠️ The response was cut off before the document update finished, so no changes were applied (your document is unchanged). Please retry — for long documents, try editing a smaller selection at a time.'
-    : canvasIssue === 'elided'
-    ? '\n\n⚠️ The response abbreviated unchanged parts of the document, so applying it would have deleted content. No changes were applied. Please retry — for long documents, try editing a smaller selection at a time.'
-    : ''
-  if (editFailedCount > 0) {
-    warningNote += `\n\n⚠️ ${editFailedCount} suggested change${editFailedCount > 1 ? 's' : ''} could not be located in the current document and ${editFailedCount > 1 ? 'were' : 'was'} skipped. The text to change may have moved or differ from what was matched.`
-  }
-  // Markup that no channel took is never shown raw; say it existed. Not when a
-  // louder note already explains that the reply's update failed as a whole.
-  if (strayMarkup && strayMarkup > 0 && !exhaustedNoActionRetries && !unretriableFailedUpdate) {
-    const many = strayMarkup > 1
-    warningNote += `\n\n⚠️ This reply also contained ${strayMarkup} document change${many ? 's' : ''} that could not be applied alongside the main one, so ${many ? 'they were' : 'it was'} left out of this message. Ask again if ${many ? 'they matter' : 'it matters'}.`
-  }
-  // The recovery round also came back without tags: say so instead
-  // of letting "已改好" stand over an unchanged document.
-  if (exhaustedNoActionRetries) {
-    warningNote += `\n\n⚠️ The model never produced a valid document update or a clear "no change" declaration (retried ${MAX_NO_ACTION_RETRIES} times), so your document is unchanged. Ask again — naming the chapter or section usually helps.`
-  }
-  if (toolCallProducedNothing) {
-    warningNote += '\n\n⚠️ The model started a document change but its request could not be used (empty or malformed arguments), so your document is unchanged. Try again — a shorter, more specific instruction usually helps.'
-  }
-  if (unretriableFailedUpdate) {
-    warningNote += '\n\n⚠️ This reply produced no usable document update, and it was resumed after a reload — so there is no request left to retry with. Your document is unchanged; send the instruction again to have another go.'
-  }
-  if (selectionGone) {
-    warningNote += '\n\n⚠️ The text you had selected is no longer where it was (the chapter changed while this ran), so nothing was written. The rewrite is above — paste it where you want it, or select the text again and retry.'
-  }
-  if (reinsertedImages > 0) {
-    warningNote += `\n\nℹ️ ${reinsertedImages} image${reinsertedImages > 1 ? 's' : ''} missing from the rewrite ${reinsertedImages > 1 ? 'were' : 'was'} restored near ${reinsertedImages > 1 ? 'their' : 'its'} original position. Delete ${reinsertedImages > 1 ? 'them' : 'it'} manually if the removal was intended.`
-  }
-  return warningNote
-}
-
-/** Sent with the final step when the budget, not the model, ends the run (wc_agent/run.py; the Python is the loop of record). */
-export const STEP_LIMIT_NOTE =
-  'This turn has used its step budget. Do not call any more tools: answer the user now with what you have, and say what is left undone.'

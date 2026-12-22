@@ -5,12 +5,9 @@
    {
     "input": [],
     "output": {
-     "NO_ACTION_RETRY_INSTRUCTION": "Your previous reply did not follow the output protocol, so NOTHING reached the document — the user saw only your message.\n\nRedo this turn. Exactly one of these two shapes is acceptable:\n- You are changing the document: emit the change inside <canvas>, <edit> or <selection_replace>, with the full content (no summaries, no \"as above\"), and end with <doc_status>updated</doc_status>.\n- You are NOT changing the document: answer normally, say what you need from the user, and end with <doc_status>unchanged</doc_status>. This is a perfectly good answer — but you may not say or imply that you edited anything.\n\nThe <doc_status> line is required either way, and it must match what you actually emitted.",
-     "MAX_NO_ACTION_RETRIES": 3,
      "ASSISTANT_PLACEHOLDER": "Thinking...",
      "INTERRUPTED_NOTICE": "⚠️ Interrupted before the model replied (the page reloaded). Send again to retry.",
-     "RECONNECT_FAILED_NOTICE": "⚠️ Could not reconnect to this generation — it may still be running on the server. Reload the page to try again.",
-     "STEP_LIMIT_NOTE": "This turn has used its step budget. Do not call any more tools: answer the user now with what you have, and say what is left undone."
+     "RECONNECT_FAILED_NOTICE": "⚠️ Could not reconnect to this generation — it may still be running on the server. Reload the page to try again."
     }
    }
   ],
@@ -413,59 +410,6 @@
      "selectionReplaceText": "",
      "isSelectionEdit": false
     }
-   }
-  ],
-  "build_completion_warnings": [
-   {
-    "input": [
-     {
-      "canvasIssue": null,
-      "editFailedCount": 0,
-      "exhaustedNoActionRetries": false,
-      "reinsertedImages": 0
-     }
-    ],
-    "output": ""
-   },
-   {
-    "input": [
-     {
-      "canvasIssue": "truncated",
-      "editFailedCount": 1,
-      "exhaustedNoActionRetries": false,
-      "reinsertedImages": 1,
-      "strayMarkup": 1
-     }
-    ],
-    "output": "\n\n⚠️ The response was cut off before the document update finished, so no changes were applied (your document is unchanged). Please retry — for long documents, try editing a smaller selection at a time.\n\n⚠️ 1 suggested change could not be located in the current document and was skipped. The text to change may have moved or differ from what was matched.\n\n⚠️ This reply also contained 1 document change that could not be applied alongside the main one, so it was left out of this message. Ask again if it matters.\n\nℹ️ 1 image missing from the rewrite was restored near its original position. Delete it manually if the removal was intended."
-   },
-   {
-    "input": [
-     {
-      "canvasIssue": "elided",
-      "editFailedCount": 2,
-      "exhaustedNoActionRetries": true,
-      "reinsertedImages": 2,
-      "strayMarkup": 2,
-      "selectionGone": true,
-      "unretriableFailedUpdate": true,
-      "toolCallProducedNothing": true
-     }
-    ],
-    "output": "\n\n⚠️ The response abbreviated unchanged parts of the document, so applying it would have deleted content. No changes were applied. Please retry — for long documents, try editing a smaller selection at a time.\n\n⚠️ 2 suggested changes could not be located in the current document and were skipped. The text to change may have moved or differ from what was matched.\n\n⚠️ The model never produced a valid document update or a clear \"no change\" declaration (retried 3 times), so your document is unchanged. Ask again — naming the chapter or section usually helps.\n\n⚠️ The model started a document change but its request could not be used (empty or malformed arguments), so your document is unchanged. Try again — a shorter, more specific instruction usually helps.\n\n⚠️ This reply produced no usable document update, and it was resumed after a reload — so there is no request left to retry with. Your document is unchanged; send the instruction again to have another go.\n\n⚠️ The text you had selected is no longer where it was (the chapter changed while this ran), so nothing was written. The rewrite is above — paste it where you want it, or select the text again and retry.\n\nℹ️ 2 images missing from the rewrite were restored near their original position. Delete them manually if the removal was intended."
-   },
-   {
-    "input": [
-     {
-      "canvasIssue": null,
-      "editFailedCount": 0,
-      "exhaustedNoActionRetries": false,
-      "reinsertedImages": 0,
-      "strayMarkup": 3,
-      "unretriableFailedUpdate": true
-     }
-    ],
-    "output": "\n\n⚠️ This reply produced no usable document update, and it was resumed after a reload — so there is no request left to retry with. Your document is unchanged; send the instruction again to have another go."
    }
   ]
  }

@@ -4,6 +4,7 @@ import { localStorage, clearWorkspaceCache, getCachedWorkspaceOwner, setCachedWo
 import { setCookie } from '../settingsPersistence'
 import { DEFAULT_CONFIGS, DEFAULT_SYSTEM_PROMPTS, MOCK_DOCUMENTS } from '../defaults'
 import { clearPendingSave } from '../syncRuntime'
+import { abandonChapterReplace } from '../documentSync'
 // Benign import cycle: serverSync only references useAppStore inside function
 // bodies, and this slice only calls initializeStoreFromServer at login time.
 import { initializeStoreFromServer } from '../serverSync'
@@ -15,12 +16,9 @@ export interface AuthSlice {
   // Auth state
   user: { username: string } | null
   csrfToken: string | null
-  setUser: (user: { username: string } | null) => void
-  setCsrfToken: (token: string | null) => void
   login: (username: string, password: string) => Promise<void>
   register: (username: string, password: string) => Promise<void>
   logout: () => Promise<void>
-  checkSession: () => Promise<void>
   /**
    * Drop the browser-local workspace when the signed-in account changes.
    * The document/version/chat caches belong to the BROWSER, so without this
@@ -30,11 +28,31 @@ export interface AuthSlice {
   resetWorkspaceForUser: (username: string | null) => Promise<void>
 }
 
+/**
+ * What to tell the user when a sign-in or registration was refused: the
+ * server's own message (a JSON `error` or `detail`, or a short text body),
+ * `fallback` when a JSON answer names none, and the status code for anything
+ * else — an empty, long (an HTML error page) or unreadable body.
+ */
+async function authErrorMessage(res: Response, fallback: string): Promise<string> {
+  try {
+    const contentType = res.headers.get('content-type')
+    if (contentType && contentType.includes('application/json')) {
+      const errData = await res.json()
+      return errData.error || errData.detail || fallback
+    }
+    const text = await res.text()
+    if (text && text.trim().length > 0 && text.length < 200) return text.trim()
+    return `Server error: HTTP ${res.status}`
+  } catch {
+    return `Server error: HTTP ${res.status}`
+  }
+}
+
 export const createAuthSlice: StateCreator<AppState, [], [], AuthSlice> = (set) => ({
   // Auth implementation
   user: null,
   csrfToken: null,
-  setUser: (user) => set({ user }),
 
   resetWorkspaceForUser: async (username) => {
     if (getCachedWorkspaceOwner() === username) return // same account: keep the cache
@@ -48,13 +66,11 @@ export const createAuthSlice: StateCreator<AppState, [], [], AuthSlice> = (set) 
       bookTitle: 'Untitled Book',
       activeBookId: 'default',
       availableBooks: [],
-      lastSyncedAt: null,
       lastSeenServerUpdatedAt: null,
       serverSaveStatus: 'saved'
     })
     setCachedWorkspaceOwner(username)
   },
-  setCsrfToken: (token) => set({ csrfToken: token }),
   login: async (username, password) => {
     const state = useAppStore.getState()
     const res = await fetch('/api/auth/login', {
@@ -65,26 +81,7 @@ export const createAuthSlice: StateCreator<AppState, [], [], AuthSlice> = (set) 
       },
       body: JSON.stringify({ username, password })
     })
-    if (!res.ok) {
-      let errMsg = 'Login failed.'
-      try {
-        const contentType = res.headers.get('content-type')
-        if (contentType && contentType.includes('application/json')) {
-          const errData = await res.json()
-          errMsg = errData.error || errData.detail || errMsg
-        } else {
-          const text = await res.text()
-          if (text && text.trim().length > 0 && text.length < 200) {
-            errMsg = text.trim()
-          } else {
-            errMsg = `Server error: HTTP ${res.status}`
-          }
-        }
-      } catch {
-        errMsg = `Server error: HTTP ${res.status}`
-      }
-      throw new Error(errMsg)
-    }
+    if (!res.ok) throw new Error(await authErrorMessage(res, 'Login failed.'))
     const data = await res.json()
     set({ user: { username: data.username }, csrfToken: data.csrfToken || state.csrfToken })
 
@@ -108,26 +105,7 @@ export const createAuthSlice: StateCreator<AppState, [], [], AuthSlice> = (set) 
       },
       body: JSON.stringify({ username, password })
     })
-    if (!res.ok) {
-      let errMsg = 'Registration failed.'
-      try {
-        const contentType = res.headers.get('content-type')
-        if (contentType && contentType.includes('application/json')) {
-          const errData = await res.json()
-          errMsg = errData.error || errData.detail || errMsg
-        } else {
-          const text = await res.text()
-          if (text && text.trim().length > 0 && text.length < 200) {
-            errMsg = text.trim()
-          } else {
-            errMsg = `Server error: HTTP ${res.status}`
-          }
-        }
-      } catch {
-        errMsg = `Server error: HTTP ${res.status}`
-      }
-      throw new Error(errMsg)
-    }
+    if (!res.ok) throw new Error(await authErrorMessage(res, 'Registration failed.'))
   },
   logout: async () => {
     const state = useAppStore.getState()
@@ -152,6 +130,9 @@ export const createAuthSlice: StateCreator<AppState, [], [], AuthSlice> = (set) 
     } catch (e) {
       console.error('Logout request failed', e)
     }
+    // A replacement of the chapter list that never landed is this account's:
+    // the next one signed in must not have its first save send it.
+    abandonChapterReplace()
     // Clear the IndexedDB cache to avoid leaving PII behind.
     // clearWorkspaceCache (not two db.remove calls) because documents are
     // stored as one record PER CHAPTER since the v3 layout — removing only the
@@ -178,7 +159,6 @@ export const createAuthSlice: StateCreator<AppState, [], [], AuthSlice> = (set) 
       user: null,
       activeBookId: 'default',
       availableBooks: [],
-      lastSyncedAt: null,
       customSystemPrompts: DEFAULT_SYSTEM_PROMPTS,
       activeSystemPromptId: 'prompt-none',
       providerConfigs: DEFAULT_CONFIGS,
@@ -198,25 +178,5 @@ export const createAuthSlice: StateCreator<AppState, [], [], AuthSlice> = (set) 
         },
       ]
     })
-  },
-  checkSession: async () => {
-    try {
-      const res = await fetch('/api/auth/session')
-      if (res.ok) {
-        const data = await res.json()
-        set({ csrfToken: data.csrfToken })
-        if (data.loggedIn) {
-          set({ user: { username: data.username } })
-          // A restored session can belong to a different account than the one
-          // whose workspace this browser has cached (another tab logged in, or
-          // the session outlived a logout).
-          await useAppStore.getState().resetWorkspaceForUser(data.username)
-        } else {
-          set({ user: null })
-        }
-      }
-    } catch (e) {
-      console.error('Failed to check session', e)
-    }
   },
 })

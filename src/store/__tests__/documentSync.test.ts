@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { useAppStore } from '../useAppStore'
 import type { CanvasDocument } from '../../types/document'
 import {
-  CLIENT_ID, markSaved, mergeServerChapters, needsTextSync, recordServerCopy, saveOtherBookEdits, serverCopies
+  CLIENT_ID, markSaved, mergeServerChapters, needsTextSync, recordServerCopy, saveOtherBookEdits, serverCopies, stubFromServerMeta
 } from '../documentSync'
 import { applyBookEvent } from '../bookEvents'
 
@@ -57,6 +57,16 @@ describe('mergeServerChapters', () => {
 
   it('drops a synced chapter the server no longer lists', () => {
     expect(mergeServerChapters([chapter('a')], [chapter('a'), chapter('gone')]).map(d => d.id)).toEqual(['a'])
+  })
+})
+
+describe('stubFromServerMeta', () => {
+  it('takes no chapter summary from the server’s list', () => {
+    // The server still lists the retired summary columns.
+    const meta = { id: 'a', title: 'Ch a', createdAt: T, updatedAt: T, revision: 2, summary: 'S', summaryContentHash: 'h' }
+    expect(stubFromServerMeta(meta)).toEqual({
+      id: 'a', title: 'Ch a', content: '', contentLoaded: false, createdAt: T, updatedAt: T, revision: 2
+    })
   })
 })
 
@@ -126,14 +136,24 @@ describe('syncToServer with revisions', () => {
     expect(doc.unsynced).toBe(false)
   })
 
-  it('sends only the summary when the text is what the server has', async () => {
-    const doc = chapter('a')
-    recordServerCopy('a', doc)
-    useAppStore.setState({ documents: [{ ...doc, summary: 'new summary' }] })
-    stubServer(() => json({ success: true, revision: 1, updatedAt: T }))
+  it('sends the title, the text and its base revision, and no chapter summary', async () => {
+    useAppStore.setState({ documents: [chapter('a', { content: '<p>edited</p>', unsynced: true, revision: 4, summary: 'S', summaryContentHash: 'h' })] })
+    stubServer(() => json({ success: true, revision: 5, updatedAt: T }))
     await useAppStore.getState().syncToServer()
     const [put] = docPuts()
-    expect(put.body).toEqual({ summary: 'new summary', summaryContentHash: null })
+    expect(put.body).toEqual({ title: 'Ch a', content: '<p>edited</p>', baseRevision: 4 })
+  })
+
+  it('sends nothing for a cached chapter whose summary differs from the server’s copy', async () => {
+    // A chapter cached by an older build can still carry a summary; summaries
+    // are retired, so it is not a change the server has to learn.
+    const doc = chapter('a')
+    recordServerCopy('a', doc)
+    useAppStore.setState({ documents: [{ ...doc, summary: 'an old summary', summaryContentHash: 'h' }] })
+    stubServer(() => json({ success: true, revision: 2, updatedAt: T }))
+    await useAppStore.getState().syncToServer()
+    expect(docPuts()).toHaveLength(0)
+    expect(calls.map(c => `${c.method} ${c.url}`)).toEqual(['PUT /api/books/book-1'])
   })
 
   it('skips a chapter the server already holds', async () => {
@@ -198,6 +218,17 @@ describe('applyBookEvent', () => {
     expect(useAppStore.getState().documents[0]).toMatchObject({ content: '<p>from the phone</p>', revision: 2, unsynced: false })
     // Recorded as the server's copy: it is not sent back.
     expect(needsTextSync(useAppStore.getState().documents[0])).toBe(false)
+  })
+
+  it('takes a renamed chapter’s title even when its text is not loaded here', async () => {
+    useAppStore.setState({ documents: [chapter('a', { content: '', contentLoaded: false })] })
+    const fetchFn = fetchChapter('<p>x</p>', 2)
+    await applyBookEvent({ id: 1, type: 'document', kind: 'updated', documentId: 'a', revision: 2, title: 'Ch a: Renamed', clientId: null }, { bookId: 'book-1', fetchFn })
+    expect(fetchFn).not.toHaveBeenCalled()
+    expect(useAppStore.getState().documents[0]).toMatchObject({ title: 'Ch a: Renamed', revision: 2, contentLoaded: false })
+    // A text-only write leaves the title alone.
+    await applyBookEvent({ id: 2, type: 'document', kind: 'updated', documentId: 'a', revision: 3, clientId: null }, { bookId: 'book-1', fetchFn })
+    expect(useAppStore.getState().documents[0]).toMatchObject({ title: 'Ch a: Renamed', revision: 3 })
   })
 
   it('never overwrites an unsynced edit; that save will conflict instead', async () => {

@@ -117,6 +117,26 @@ interfaces is not refused: in particular the router's public (WAN) address,
 which hairpin NAT may forward into the LAN — name nothing there, and if
 your router forwards ports, keep those services behind their own login.
 
+### LAN links in chat
+
+The agent's browser refuses LAN addresses. To let it open a page on your
+LAN when YOU write its link in a chat message, name your account (and, for
+a service behind a Basic-auth login, its credentials) in the API's
+environment:
+
+```bash
+WEB_LAN_LINK_USERS=alice
+WEB_LAN_CREDENTIALS=reader:secret@nas.example.lan:8080
+```
+
+Only the host:port of a link in your own message opens, never one a page
+or the model came up with; loopback and link-local addresses never do.
+Credentials go only to their host:port, and only from the page you
+linked. A link to the API server's own LAN address opens too, on the port
+you wrote. Name only your own accounts: registration is open. With
+`WEB_PROXY` set, LAN links are off, because the proxy would resolve the
+name, and the credentials would go wherever it points.
+
 `WEB_PROXY` (e.g. `socks5://127.0.0.1:9050` for a local Tor) also carries
 the public images of a paste. The server sends the proxy the address it has
 checked, never the name alone, so the proxy cannot be steered to a private
@@ -129,14 +149,82 @@ nginx or Caddy, a paste request finishes within ~55 s, under their usual
 HTTP proxy, public pasted images are refused — its tunnel cannot carry the TLS name of a pinned
 address — and the API logs that at startup too.
 
+## Model lifecycle & control plugins (optional)
+
+Web Canvas core executes **zero subprocesses** and knows nothing about local
+scripts, systemd units, Docker, or vendor-specific inference server APIs. To
+start/stop local models or expose runtime controls (such as VRAM unloading or
+LoRA adapter toggles) in the Settings modal, run one or more
+loopback HTTP plugin sidecars and point `api_server.py` at them via its
+environment (for example, `Environment=` / `EnvironmentFile=` in
+`web-canvas.service`, then restart the API):
+
+```bash
+WEB_CANVAS_PLUGIN_URLS=http://127.0.0.1:9101
+WEB_CANVAS_PLUGIN_TOKEN=replace-with-a-long-random-token
+```
+
+- `WEB_CANVAS_PLUGIN_URLS`: comma-separated loopback URLs. Only `localhost`,
+  `127.0.0.1`, and `::1` over `http`/`https` are accepted (SSRF protection;
+  non-loopback entries are ignored with a warning). When unset or empty, the
+  feature is completely off — zero UI and zero network calls.
+- `WEB_CANVAS_PLUGIN_TOKEN`: optional shared Bearer token sent as
+  `Authorization: Bearer <token>` to plugins. It is never logged or sent to the
+  browser.
+
+Core enforces authentication and CSRF on `/api/plugins/*`, sanitizes plugin
+payloads and renders all strings as plain text, refuses to stop a model with
+HTTP 409 while a generation job or agent run is active/queued for it, and
+auto-wakes a stopped managed model on demand before dispatching a call.
+Automatic stop/start on model changes runs **only** on explicit provider or
+model switches in Settings or the top header — never on book switches.
+
+Two zero-dependency (Python standard library only) reference plugins ship in
+`contrib/plugins/`:
+
+- `contrib/plugins/ollama_vram.py` — stock Ollama VRAM manager (`--port 9101`,
+  `--ollama-url http://127.0.0.1:11434`, `--keep-alive 30m`,
+  `--token-env WEB_CANVAS_PLUGIN_TOKEN`). Loads models on start, unloads VRAM
+  with `keep_alive: 0` on stop, and adds an `Unload VRAM` Settings action.
+- `contrib/plugins/shell_models.py` — config-driven manager for local servers
+  (llama.cpp, vLLM, systemd, Docker) with optional `exclusiveGroup` single-GPU
+  mutual exclusion, `contextWindowFromModelsEndpoint`, and declarative `http` or
+  `exec` controls (`--config /path/to/plugins.json --port 9101`).
+
+Minimal systemd user unit (`~/.config/systemd/user/web-canvas-plugin.service`):
+
+```ini
+[Unit]
+Description=Web Canvas Model Plugin Sidecar
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/web_canvas
+EnvironmentFile=%h/.config/web-canvas/plugin.env
+ExecStart=/usr/bin/python3 contrib/plugins/ollama_vram.py --port 9101 \
+  --ollama-url http://127.0.0.1:11434 --keep-alive 30m --token-env WEB_CANVAS_PLUGIN_TOKEN
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+```
+
+See [contrib/plugins/README.md](../contrib/plugins/README.md) for the complete
+Protocol v1 specification, `shell_models.py` configuration schema, and custom
+plugin guide.
+
 ## Logs
 
 - `api-server.log` (or wherever the unit sends it): the API's own lines —
-  job starts, time to first token, per-job usage with prompt-cache hits, and a
+  job starts, time to first token, per-job usage with prompt-cache hits, a
   `prefix:` line saying where a request departs from the conversation's
-  previous one.
+  previous one, and a warning when the provider ended a reply abnormally
+  (its stop reason and how much had streamed — never the reply's text).
 - `.local_db/step-journal/<date>.jsonl` (kept 7 days): every finished step's
-  reasoning, visible text and tool calls — why a turn did what it did.
+  reasoning, visible text and tool calls — why a turn did what it did; a
+  step the provider ended abnormally carries its `stopReason`.
 - `app.log`: the development orchestrator and Vite.
 
 ## Troubleshooting

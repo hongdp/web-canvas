@@ -1,10 +1,10 @@
-"""Port of src/utils/attachments.ts — a book's reference files as the agent reads them."""
+"""A book's reference files as the agent reads them (Python-owned; formerly src/utils/attachments.ts)."""
 import re
 from typing import Any, Dict, List, Optional
 
-from .jsstr import JS_WS, js_trim
+from .jsstr import JS_WS_CLASS, js_trim
 
-_WS = "[" + "".join("\\" + c if c in "\\]^-" else c for c in JS_WS) + "]"
+_WS = JS_WS_CLASS
 _BLOCK_SPLIT = re.compile(r"\n" + _WS + r"*\n")
 _CJK = re.compile("[　-〿㐀-䶿一-鿿豈-﫿＀-￯]")
 _HEADING = re.compile(r"^(?:第[零〇一二三四五六七八九十百千万两\d０-９]+[章节回卷部集篇话]|chapter" + _WS + r"+[\divxlc]+\b|序章|序言|楔子|引子|尾声|后记|番外)", re.I)
@@ -213,7 +213,7 @@ _RANGE = re.compile(r"^第?" + _WS + r"*([零〇一二三四五六七八九十�
 
 
 def find_attachment_range(sections: List[Dict[str, Any]], query: str) -> Optional[Dict[str, Any]]:
-    """Port of findAttachmentRange: a section, or a run of numbered sections ("第10–20章")."""
+    """A section, or a run of numbered sections ("第10–20章")."""
     q = js_trim(query or "")
     m = _RANGE.match(q)
     if m:
@@ -233,7 +233,7 @@ LIST_SECTION_LINES = 200
 
 def render_section_list(meta: Dict[str, Any], sections: List[Dict[str, Any]], start: int = 1, max_lines: int = LIST_SECTION_LINES,
                         continue_args: str = "") -> str:
-    """Port of renderSectionList."""
+    """An attachment's sections as `list` shows them: one numbered line each with its ¶ span, `max_lines` from `start`."""
     head = f'=== {meta["ref"]} "{meta["name"]}" — {meta["paragraphs"]} paragraphs, {meta["chars"]} characters ==='
     if not sections:
         return (f'{head}\nNo section headings here. Find places with grep chapters=["{meta["ref"]}"] and read them by ¶ '

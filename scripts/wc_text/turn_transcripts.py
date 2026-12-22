@@ -1,4 +1,4 @@
-"""Port of src/utils/turnTranscripts.ts — earlier turns replayed as they were sent (cache_continuity.md §3.1)."""
+"""Earlier turns replayed as they were sent, cache_continuity.md §3.1 (Python-owned; formerly src/utils/turnTranscripts.ts)."""
 from typing import Any, Dict, List, Optional
 
 from .llm_context import trim_history_for_context
@@ -62,7 +62,7 @@ def _without_id(m: Dict[str, Any]) -> Dict[str, Any]:
 
 def history_window(entries: List[Dict[str, Any]], units: List[Dict[str, Any]], transcripts: Dict[str, Dict[str, Any]],
                    start: int, max_chars: Optional[int]) -> Dict[str, Any]:
-    """The history messages from entry `start` on, within `max_chars` (None = no cap); see historyWindow."""
+    """The history messages from entry `start` on, within `max_chars` (None = no cap)."""
     kept = [u for u in units if u["start"] >= start]
     if not any(u["turn"] is not None for u in kept):
         return {"messages": trim_history_for_context([_without_id(m) for m in entries[start:]],

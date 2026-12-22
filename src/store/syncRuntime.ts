@@ -19,6 +19,26 @@ export const setIsInitialized = (value: boolean) => {
   isInitialized = value
 }
 
+/**
+ * Run `fn` with the auto-save paused: store updates it makes only refresh the
+ * change-tracking baseline and schedule no save. For state the server already
+ * holds (a book it just sent, a save it just confirmed).
+ *
+ * The flag is restored in a `finally`: a callback that throws (a malformed
+ * book answer) must not leave auto-save off for the rest of the session.
+ * `fn` must be synchronous — paused across an await, the edits the user makes
+ * meanwhile would schedule no save either.
+ */
+export const withAutoSavePaused = <T>(fn: () => T): T => {
+  const was = isInitialized
+  isInitialized = false
+  try {
+    return fn()
+  } finally {
+    isInitialized = was
+  }
+}
+
 // Debounce handle for the auto-save subscription's syncToServer timer.
 let saveTimeout: ReturnType<typeof setTimeout> | null = null
 
@@ -71,4 +91,21 @@ export const schedulePendingSave = (callback: () => void, delayMs: number) => {
     firstScheduledAt = null
     callback()
   }, Math.min(delayMs, MAX_SAVE_STARVATION_MS - starvedFor))
+}
+
+// Tracks an explicit conversation flush (Clear Chat / Edit & Resubmit) so a run
+// submitted immediately afterward waits for PUT /api/books/{id} to land first.
+let inFlightFlush: Promise<void> | null = null
+
+export const trackSaveFlush = (promise: Promise<void>): Promise<void> => {
+  const settled = promise.catch(() => undefined).finally(() => {
+    if (inFlightFlush === settled) inFlightFlush = null
+  })
+  inFlightFlush = settled
+  return settled
+}
+
+export const waitForSaveFlush = async (): Promise<void> => {
+  const pending = inFlightFlush
+  if (pending) await pending
 }

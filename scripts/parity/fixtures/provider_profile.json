@@ -29,6 +29,10 @@
     "output": {
      "mode": "automatic",
      "maxBreakpoints": 0,
+     "cachedTokensPath": [
+      "prompt_tokens_details",
+      "cached_tokens"
+     ],
      "exclusiveCache": true,
      "windowDiscovered": true
     }

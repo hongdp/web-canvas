@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "note": "Invented text for tests and fixtures. New CJK text, Title-Case names and example hosts in tests come from here; entries are added after review.",
+  "zh": {
+    "names": [],
+    "words": [],
+    "sentences": [],
+    "chars": []
+  },
+  "en": {
+    "names": [],
+    "titles": [],
+    "phrases": [
+      "Add Column Right",
+      "Add Row Below",
+      "Bad Apply",
+      "Bad Probe",
+      "Bullet List",
+      "Creative Mode",
+      "Declarative Control Plugins",
+      "Delete Column",
+      "Delete Row",
+      "Delete Table",
+      "Example Local",
+      "Example Model",
+      "Example Plugin",
+      "Failing Action",
+      "Flush Cache",
+      "Header Only Mode",
+      "Imported Preset",
+      "Inline Code",
+      "Insert Table",
+      "Invalid Date",
+      "Local Models",
+      "Manual Snapshot",
+      "Model Lifecycle",
+      "Model One",
+      "Model Two",
+      "New Preset",
+      "Power Mode",
+      "Power Profile",
+      "Remote Helper",
+      "Run Maintenance",
+      "Script Mode",
+      "Set Active",
+      "Settings Only",
+      "Silent Toggle",
+      "Slow Local",
+      "Untitled Version"
+    ]
+  },
+  "hosts": [
+    "localhost.example.com",
+    "me.example",
+    "meta.example",
+    "router.example"
+  ]
+}

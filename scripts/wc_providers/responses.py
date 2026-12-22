@@ -19,8 +19,8 @@ logger = logging.getLogger("web_canvas.generation")
 def _response_items(message: Dict[str, Any]) -> List[Dict[str, Any]]:
     """An assistant message's xAI Responses output items, verbatim.
 
-    Mirrors `responseItemsOf` in providerMessages.ts. The items are opaque
-    (the reasoning ciphertext above all) and go back exactly as they came.
+    The items are opaque (the reasoning ciphertext above all) and go back
+    exactly as they came.
     """
     if message.get("role") != "assistant":
         return []
@@ -63,6 +63,8 @@ def build_responses_request(
     headers: Dict[str, str] = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    # xAI routes requests with the same conversation id to the same cache shard,
+    # which maximizes automatic prompt-cache hits across turns.
     if provider == "grok" and config.get("conversationId"):
         headers["x-grok-conv-id"] = str(config["conversationId"])
 
@@ -206,6 +208,11 @@ async def _stream_responses(
                 job.note_loop_triggers((event.get("doom_loop_check") or {}).get("triggers"))
             elif kind in ("response.completed", "response.incomplete"):
                 job.note_loop_triggers(((event.get("response") or {}).get("doom_loop_check") or {}).get("triggers"))
+                if kind == "response.incomplete":
+                    # Recorded, not acted on: why the reply ended short (max_output_tokens, content_filter),
+                    # for the log and the step journal (GenerationJob.note_stop_reason).
+                    reason = ((event.get("response") or {}).get("incomplete_details") or {}).get("reason")
+                    job.note_stop_reason(f"incomplete: {reason}" if reason else "incomplete")
                 u = (event.get("response") or {}).get("usage") or {}
                 usage = {
                     "promptTokens": u.get("input_tokens") or 0,

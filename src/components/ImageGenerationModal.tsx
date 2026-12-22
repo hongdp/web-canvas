@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react'
+import React, { memo, useState, useEffect, useRef, useCallback } from 'react'
 import { X, Wand2 } from 'lucide-react'
 import { generateImage, enhancePromptWithLLM, DEFAULT_IMAGE_STYLE_SYSTEM_PROMPT } from '../services/imageGen'
 import {
@@ -9,6 +9,7 @@ import {
   fetchImageModels,
 } from '../services/imageGenModels'
 import type { AspectRatio } from '../services/imageGenModels'
+import { useShallow } from 'zustand/react/shallow'
 import { useAppStore } from '../store/useAppStore'
 import { ImageGenInputStep } from './imageGen/ImageGenInputStep'
 import { ImageGenEnhanceStep } from './imageGen/ImageGenEnhanceStep'
@@ -28,7 +29,7 @@ interface ImageGenerationModalProps {
 
 // ─── Main Component ──────────────────────────────────────────────────────────
 
-export const ImageGenerationModal: React.FC<ImageGenerationModalProps> = ({
+const ImageGenerationModalImpl: React.FC<ImageGenerationModalProps> = ({
   isOpen,
   onClose,
   initialPrompt = '',
@@ -38,7 +39,12 @@ export const ImageGenerationModal: React.FC<ImageGenerationModalProps> = ({
   const {
     imageGenConfig, updateImageGenConfig,
     activeProvider, providerConfigs,
-  } = useAppStore()
+  } = useAppStore(useShallow(s => ({
+    imageGenConfig: s.imageGenConfig,
+    updateImageGenConfig: s.updateImageGenConfig,
+    activeProvider: s.activeProvider,
+    providerConfigs: s.providerConfigs,
+  })))
 
   // ── Input fields ──
   const [rawPrompt, setRawPrompt] = useState(initialPrompt)
@@ -398,3 +404,7 @@ export const ImageGenerationModal: React.FC<ImageGenerationModalProps> = ({
     </div>
   )
 }
+
+// memo() around a named declaration, not an inline function: the react-hooks
+// lint rules do not look inside a component written as memo(function …).
+export const ImageGenerationModal = memo(ImageGenerationModalImpl)

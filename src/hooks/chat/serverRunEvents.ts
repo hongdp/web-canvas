@@ -51,18 +51,41 @@ export function ensureRunMessages(messages: ChatMessage[], run: ServerRunSummary
   return out
 }
 
-const update = (messages: ChatMessage[], id: string | null | undefined, fn: (m: ChatMessage) => ChatMessage): ChatMessage[] =>
-  id ? messages.map(m => (m.id === id ? fn(m) : m)) : messages
+/** `fn` applied to the message `id` names. The input array itself when `fn` handed that message back unchanged. */
+const update = (messages: ChatMessage[], id: string | null | undefined, fn: (m: ChatMessage) => ChatMessage): ChatMessage[] => {
+  if (!id) return messages
+  let changed = false
+  const next = messages.map(m => {
+    if (m.id !== id) return m
+    const out = fn(m)
+    if (out !== m) changed = true
+    return out
+  })
+  return changed ? next : messages
+}
 
 /** The bubble while the run goes: finished steps from the record, the step in flight after them. */
 function paint(m: ChatMessage, live: RunLive | undefined): ChatMessage {
   const chat = live ? splitStreamingResponse(live.text).chatText.trim() : ''
   const liveLine = [chat, live?.progress ?? ''].filter(Boolean).join('\n\n')
-  const agent = m.agent ? { ...m.agent, live: liveLine || undefined } : m.agent
   const finished = (m.agent?.timeline ?? []).flatMap(item => (item.type === 'text' ? [item.text] : [])).join('\n\n')
   const body = [finished, liveLine].filter(Boolean).join('\n\n') || (m.content === ASSISTANT_PLACEHOLDER ? ASSISTANT_PLACEHOLDER : 'Updating document...')
   const prefix = m.agent?.prefix
-  return { ...m, agent, content: prefix ? `${prefix}\n\n${body}` : body }
+  const content = prefix ? `${prefix}\n\n${body}` : body
+  /*
+   * Problem: every `delta` of a run wrote the chat messages to the store —
+   *   one full render of the app and one reset of the save debounce per
+   *   provider delta, for a bubble that had not changed.
+   * Root Cause: while the model streams inside a <canvas> / <selection_replace>
+   *   / <edit> block the chat text ahead of the tag is constant, yet this
+   *   always built a new message, and `update` a new array.
+   * Fix: a bubble whose text and live line are what it already shows is handed
+   *   back as it is; `update` then returns its input array, and the hook skips
+   *   the store write (useChatLLM, the delta / progress branch).
+   */
+  if (content === m.content && (!m.agent || (liveLine || undefined) === m.agent.live)) return m
+  const agent = m.agent ? { ...m.agent, live: liveLine || undefined } : m.agent
+  return { ...m, agent, content }
 }
 
 /**
@@ -79,9 +102,20 @@ export function applyRunEvent(messages: ChatMessage[], event: ServerRunEvent, li
     }
     case 'started': {
       if (!run) return messages
-      live.set(run.id, { text: '', progress: null })
+      /*
+       * Problem: on the sending tab, SSE `started` + `progress` (e.g. model wake
+       *   or conversation compaction) can arrive before `POST /runs` resolves,
+       *   and `startServerTurn` then dispatches a synthetic `started` event.
+       * Root Cause: resetting `live.set(run.id, { text: '', progress: null })`
+       *   on `started` wiped the in-flight progress line back to "Thinking...".
+       * Fix: preserve any existing `live` entry for `run.id` (`step_started`,
+       *   `step`, `paused`, and `finished` already reset or delete it at
+       *   lifecycle boundaries).
+       */
+      const entry = live.get(run.id) ?? { text: '', progress: null }
+      live.set(run.id, entry)
       const withBubbles = ensureRunMessages(messages, run)
-      return update(withBubbles, run.assistantMessageId, m => paint({ ...m, agent: runningRecord(run, 'running') }, live.get(run.id)))
+      return update(withBubbles, run.assistantMessageId, m => paint({ ...m, agent: runningRecord(run, 'running') }, entry))
     }
     case 'step_started': {
       const entry = live.get(event.runId) ?? { text: '', progress: null }
@@ -184,4 +218,27 @@ export function runUsageDelta(
   }
   if (delta.promptTokens === 0 && delta.completionTokens === 0) return null
   return { delta, total }
+}
+
+/**
+ * Did the turn rewrite the selection it was sent with? Only then is the
+ * selection spent (its text is no longer in the chapter).
+ *
+ * Problem: every finished selection turn cleared the store's selection, so
+ *   a turn that ended in an error before writing anything (the provider
+ *   declined, a step failed) took the selection with it, and the same
+ *   message sent again carried none: the model had to ask what to rewrite.
+ * Root Cause: the clear keyed on "the turn had a selection", not on "the
+ *   turn rewrote it".
+ * Fix: decide from the record the finished event carries. A selection write
+ *   is a `touched` entry of kind 'selection'. The record keeps one kind per
+ *   chapter, the highest ranked (scripts/wc_agent/tools/chapter_state.py
+ *   `touch`), so a whole rewrite or a polish of the selection's chapter
+ *   ('rewrite', 'polished') can hide it — and rewrites the selected text with
+ *   the rest of the chapter anyway — so those spend it too. Anything else
+ *   (no write, edits elsewhere, a turn stopped before the rewrite) keeps it.
+ */
+export function turnSpentSelection(record: AgentTurnRecord | undefined, startId: string): boolean {
+  return (record?.touched ?? []).some(t =>
+    t.kind === 'selection' || (t.documentId === startId && (t.kind === 'rewrite' || t.kind === 'polished')))
 }

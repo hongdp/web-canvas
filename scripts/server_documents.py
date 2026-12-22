@@ -20,11 +20,11 @@ def now_iso() -> str:
 
 
 def list_documents(username: str, book_id: str) -> List[Dict[str, Any]]:
-    """Chapter metadata in book order (no content)."""
+    """Chapter metadata in book order (no content, and no summary: chapter summaries are not used)."""
     conn = get_db()
     try:
         rows = conn.execute(
-            "SELECT id, title, sort_order, revision, summary, summary_content_hash, created_at, updated_at, pinned "
+            "SELECT id, title, sort_order, revision, created_at, updated_at, pinned "
             "FROM documents WHERE username = ? AND book_id = ? ORDER BY sort_order",
             (username, book_id)).fetchall()
         return [dict(r) for r in rows]
@@ -67,8 +67,11 @@ def write_document(username: str, book_id: str, doc_id: str, *, content: Optiona
         conn.commit()
     finally:
         conn.close()
+    # The title rides along: a tab that has not loaded this chapter's text
+    # still shows its title in the sidebar (bookEvents.ts).
     server_events.hub.publish(username, book_id, {"type": "document", "kind": "updated", "documentId": doc_id,
-                                                  "revision": revision, "clientId": client_id})
+                                                  "revision": revision, "clientId": client_id,
+                                                  **({"title": title} if title is not None else {})})
     return {"ok": True, "revision": revision, "updatedAt": now}
 
 
@@ -107,7 +110,8 @@ def reorder_documents(username: str, book_id: str, doc_ids: List[str], client_id
     return now
 
 
-def delete_document(username: str, book_id: str, doc_id: str, client_id: Optional[str] = None) -> None:
+def delete_document(username: str, book_id: str, doc_id: str, client_id: Optional[str] = None) -> str:
+    """Remove a chapter (the delete endpoint and a run's delete_chapter). Returns the stamp it gave the book."""
     now = now_iso()
     conn = get_db()
     try:
@@ -118,6 +122,7 @@ def delete_document(username: str, book_id: str, doc_id: str, client_id: Optiona
         conn.close()
     delete_document_content(username, book_id, doc_id)
     server_events.hub.publish(username, book_id, {"type": "document", "kind": "deleted", "documentId": doc_id, "clientId": client_id})
+    return now
 
 
 def snapshot_document(username: str, book_id: str, doc_id: str, label: str, content: str) -> Dict[str, Any]:

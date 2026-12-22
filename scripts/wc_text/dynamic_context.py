@@ -1,4 +1,4 @@
-"""Port of src/hooks/chat/dynamicContext.ts — the ledger block and the volatile tail."""
+"""The ledger block and the volatile tail (Python-owned; formerly src/hooks/chat/dynamicContext.ts)."""
 from typing import Callable, Dict, List, Optional, Union
 
 from .chapter_index import build_chapter_index
@@ -60,9 +60,13 @@ def build_volatile_tail(documents: List[Dict], active_document_id: Optional[str]
     pending_block = f"\n\n{pending}" if pending else ""
     if selected_text:
         clean_selected = preserve_images(selected_text)
+        active_section = (
+            opts["activeOverride"] if opts.get("activeOverride") is not None
+            else f'CURRENT ACTIVE DOCUMENT CONTENT (For context):\n"""\n{clean_active}\n"""'
+        )
         return ("I have selected the following text in the document. I want you to focus your action on this specific text.\n"
                 f"{index_block}\nCURRENT SELECTED TEXT:\n\"\"\"\n{clean_selected}\n\"\"\"\n\n"
-                f"CURRENT ACTIVE DOCUMENT CONTENT (For context):\n\"\"\"\n{clean_active}\n\"\"\"{pending_block}")
+                f"{active_section}{pending_block}")
     if opts.get("activeOverride") is not None:
         return f"Here is the current state of my document.\n{index_block}\n{opts['activeOverride']}{pending_block}"
     label = ("Your writes change this chapter unless you name another" if opts.get("agentTools")
@@ -76,11 +80,14 @@ def build_volatile_tail(documents: List[Dict], active_document_id: Optional[str]
 # ── Context as differences (cache_continuity.md §3.2, §3.3) ─────────────────
 
 def diff_tail_parts(full: Dict, previous: Optional[Dict], present: List[str], turn: str) -> Dict:
-    """Port of diffTailParts: each part in full, or one line when the copy the model has is replayed."""
+    """Each part in full, or one line when the copy the model has is replayed."""
     previous = previous or {}
 
     def has(p: Optional[Dict], h: str) -> bool:
-        return bool(p) and p["hash"] == h and p["turn"] in present
+        if not p or p["hash"] != h or p["turn"] not in present:
+            return False
+        base = p.get("baseTurn")
+        return base is None or base in present
 
     sent: Dict = {}
     index = full["index"]
@@ -104,8 +111,13 @@ def diff_tail_parts(full: Dict, previous: Optional[Dict], present: List[str], tu
     if a:
         prev = previous.get("active")
         if prev and prev.get("id") == a["id"] and has(prev, a["hash"]):
-            active = (f'CURRENT ACTIVE DOCUMENT: #{a["number"]} "{a["title"]}" — unchanged since your last turn; its text is earlier '
-                      "in this conversation. Your writes change this chapter unless you name another.")
+            if prev.get("edited"):
+                active = (f'CURRENT ACTIVE DOCUMENT: #{a["number"]} "{a["title"]}" — matches your edits from an earlier turn; '
+                          "its text and your changes are earlier in this conversation (call read if you want to verify paragraph numbers). "
+                          "Your writes change this chapter unless you name another.")
+            else:
+                active = (f'CURRENT ACTIVE DOCUMENT: #{a["number"]} "{a["title"]}" — unchanged since your last turn; its text is earlier '
+                          "in this conversation. Your writes change this chapter unless you name another.")
             sent["active"] = prev
         else:
             sent["active"] = {"id": a["id"], "hash": a["hash"], "turn": turn}
@@ -114,7 +126,7 @@ def diff_tail_parts(full: Dict, previous: Optional[Dict], present: List[str], tu
 
 def pinned_updates(pins: List[Dict], ledger: List[Dict], previous: Optional[Dict], present: List[str], turn: str,
                    names: Dict[str, str], keep: List[str]) -> Dict:
-    """Port of pinnedUpdates: pinned chapters while the ledger is frozen."""
+    """Pinned chapters while the ledger is frozen."""
     previous = previous or {}
     sent: Dict = {}
     blocks: List[str] = []

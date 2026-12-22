@@ -1,5 +1,4 @@
-"""Port of src/agent/chapters.ts — how the model names a chapter."""
-import math
+"""How the model names a chapter (Python-owned; formerly src/agent/chapters.ts)."""
 import re
 from typing import Any, Dict, List, Union
 
@@ -56,7 +55,3 @@ def resolve_chapter(ref: Any, chapters: List[Dict[str, Any]]) -> Union[Dict[str,
         return (f'"{ref}" matches {len(partial)} chapters — pass a number instead:\n'
                 + "\n".join(f'#{i + 1} "{c["title"]}"' for c, i in partial[:MAX_LISTED]))
     return f'No chapter is titled "{ref}". The chapters are:\n{_list_chapters(chapters)}'
-
-
-def _unused() -> None:  # keeps math imported for callers that expect it
-    return math.inf and None

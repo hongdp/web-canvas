@@ -1,7 +1,38 @@
 """Shared pytest setup for the backend tests."""
-import pytest
+# Problem: importing the server modules initializes whatever database and
+#   storage directory they resolve to: api_server runs init_db(), the legacy
+#   file migration and two ensure_tables() at import, and server_secrets
+#   creates or reads the sealing key beside that database. Under pytest that
+#   was the checkout's own .local_db (the live server's database when the
+#   suite runs from the main checkout, as the pre-push hook does) and a
+#   cwd-relative storage/ directory.
+# Root cause: server_db, server_config and server_generation read
+#   WEB_CANVAS_DB_DIR / VITE_STORAGE_DIR once, at import, and nothing set them.
+# Fix: point both at one throwaway directory here, BEFORE the first server
+#   module is imported. Plain assignment, not setdefault: a developer's shell
+#   may export the real install's directories. Nothing may be imported above
+#   these lines except the standard library.
+import atexit
+import os
+import shutil
+import tempfile
 
-import server_generation
+_ISOLATED_ROOT = tempfile.mkdtemp(prefix="wc-pytest-")
+os.environ["WEB_CANVAS_DB_DIR"] = os.path.join(_ISOLATED_ROOT, "db")
+os.environ["VITE_STORAGE_DIR"] = os.path.join(_ISOLATED_ROOT, "storage")
+os.environ["WEB_CANVAS_PLUGIN_URLS"] = ""
+os.environ["WEB_CANVAS_PLUGIN_TOKEN"] = ""
+atexit.register(shutil.rmtree, _ISOLATED_ROOT, ignore_errors=True)
+
+import pytest  # noqa: E402
+
+import server_generation  # noqa: E402
+
+
+@pytest.fixture(scope="session")
+def isolated_server_root():
+    """The throwaway directory this session's database and storage live under."""
+    return _ISOLATED_ROOT
 
 
 @pytest.fixture(autouse=True)

@@ -7,10 +7,13 @@ the provider modules call it through this module, so the patch takes.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import re
+import ssl
+import threading
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
@@ -19,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 import httpx
 
 from wc_text.document_tools import from_openai_tools, to_anthropic_tools, to_gemini_tools
+from wc_text.reasoning_effort import REASONING_EFFORTS
 from wc_text.retry_policy import parse_retry_after
 
 if TYPE_CHECKING:
@@ -52,13 +56,21 @@ class ProviderError(Exception):
     `status` is the HTTP status when there was one, `retry_after` the
     provider's Retry-After in seconds, `transient` a failure reported inside
     the stream that the same request may survive (xAI's server_error).
+    `kind` names a failure the job classifies as itself (server_generation.
+    classify_failure): "refusal" is a provider that ended a reply partway by
+    declining it — never sent again unasked, never redone.
     """
 
-    def __init__(self, message: str, status: Optional[int] = None, retry_after: Optional[float] = None, transient: bool = False) -> None:
+    def __init__(self, message: str, status: Optional[int] = None, retry_after: Optional[float] = None, transient: bool = False,
+                 kind: Optional[str] = None, scaling_up: bool = False) -> None:
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
         self.transient = transient
+        self.kind = kind
+        #: A deployment scaled to zero is starting (Fireworks' 503 DEPLOYMENT_SCALING_UP): worth
+        #: waiting minutes for, not the seconds a transient failure gets.
+        self.scaling_up = scaling_up
 
 
 _RETRY_DELAY_RE = re.compile(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"')
@@ -95,24 +107,33 @@ def _http_error(provider_label: str, response: Any, text: str) -> ProviderError:
         retry_after = body_delay
     note = f" (retry after {retry_after:.0f}s)" if retry_after and retry_after >= 60 else ""
     return ProviderError(f"{provider_label} API error ({response.status_code}): {message or 'request failed'}{note}",
-                         status=response.status_code, retry_after=retry_after)
+                         status=response.status_code, retry_after=retry_after,
+                         scaling_up=response.status_code == 503 and "DEPLOYMENT_SCALING_UP" in (text or ""))
 
 
 class _JobAborted(Exception):
     """Raised inside a streaming loop once the abort endpoint has been hit."""
 
+#: Headers whose whole value is an API key, lower-cased.
+_KEY_HEADERS = frozenset({"x-api-key", "x-goog-api-key"})
+
+
 def mask_request_details(url: str, headers: Dict[str, str], body: Any) -> Dict[str, Any]:
     """Mask credentials in a request for safe debug logging.
 
-    Mirrors `maskRequestDetails` in src/services/llm.ts. API keys must never
-    reach the logs (spec §6): bearer tokens, `x-api-key`, and Gemini's
-    `?key=` query parameter are all redacted.
+    API keys must never reach the logs (spec §6). Every place a provider's
+    key travels is redacted: the `Authorization` bearer token (OpenAI, grok,
+    Moonshot and other OpenAI-compatible servers), Anthropic's `x-api-key`,
+    Gemini's `x-goog-api-key`, and a `key=` URL parameter. Header names are
+    matched whatever their case.
     """
     masked_headers = dict(headers)
-    if "Authorization" in masked_headers:
-        masked_headers["Authorization"] = "Bearer ***"
-    if "x-api-key" in masked_headers:
-        masked_headers["x-api-key"] = "***"
+    for name in masked_headers:
+        lowered = name.lower()
+        if lowered == "authorization":
+            masked_headers[name] = "Bearer ***"
+        elif lowered in _KEY_HEADERS:
+            masked_headers[name] = "***"
     return {
         "url": re.sub(r"key=[^&]+", "key=***", url),
         "headers": masked_headers,
@@ -120,7 +141,7 @@ def mask_request_details(url: str, headers: Dict[str, str], body: Any) -> Dict[s
     }
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Provider request builders — ported from src/services/llm.ts
+# Request building — the helpers the provider modules share
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _split_data_url(image: str) -> Optional[Tuple[str, str]]:
@@ -202,7 +223,7 @@ def _parsed_arguments(call: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _tool_specs(tools: Any) -> List[Dict[str, Any]]:
-    """The OpenAI-shaped tool list a request carries, read back (`fromOpenAITools`;
+    """The OpenAI-shaped tool list a request carries, read back (`from_openai_tools`;
     malformed entries are skipped rather than failing the whole request)."""
     return from_openai_tools(tools if isinstance(tools, list) else None)
 
@@ -212,7 +233,7 @@ def _anthropic_tools(tools: Any) -> List[Dict[str, Any]]:
 
 
 def _gemini_tools(tools: Any) -> List[Dict[str, Any]]:
-    """`toGeminiTools`, or nothing at all for a request without tools."""
+    """`to_gemini_tools`, or nothing at all for a request without tools."""
     specs = _tool_specs(tools)
     return to_gemini_tools(specs) if specs else []
 
@@ -221,37 +242,54 @@ def _gemini_tools(tools: Any) -> List[Dict[str, Any]]:
 # Reasoning effort
 # ══════════════════════════════════════════════════════════════════════════════
 #
-# Mirrors src/utils/reasoningEffort.ts — the client resolves the level against
-# its capability table and sends the RESULT, so this module only has to know
-# how each provider spells it. Keep the two in step: a level the client sends
-# and this drops is a setting the user changed for nothing.
-
-#: Anthropic and Gemini take a token budget instead of a word.
-THINKING_BUDGET_TOKENS = {
-    "minimal": 512,
-    "low": 1024,
-    "medium": 4096,
-    "high": 16384,
-    "xhigh": 32768,
-}
+# A request carries the user's RAW setting. The Anthropic, Gemini, Moonshot
+# and OpenAI builders resolve it against the model themselves
+# (wc_text.reasoning_effort.resolve_reasoning_effort); the helper below is for
+# the builders that send the level as it was set — grok on the Responses API
+# and the plain Chat Completions dialect.
 
 
 def _reasoning_effort(config: Dict[str, Any]) -> Optional[str]:
-    """The level the client resolved, or None when the parameter is to be omitted."""
+    """The level as set, or None when the parameter is to be omitted (unset, "default", or not a level)."""
     effort = config.get("reasoningEffort")
     if not effort or effort == "default":
         return None
-    return str(effort) if str(effort) in THINKING_BUDGET_TOKENS else None
+    level = str(effort)
+    return level if level != "default" and level in REASONING_EFFORTS else None
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Provider streaming
 # ══════════════════════════════════════════════════════════════════════════════
 
+# Problem: every model call (each step, each polish chunk, each analysis or
+#   summary side call) blocked the event loop for about 17 ms before a byte
+#   was sent.
+# Root Cause: httpx.AsyncClient builds a new SSL context at construction,
+#   which loads the CA bundle from disk each time, and a client is built per
+#   call.
+# Fix: the context is built once, off the loop, and handed to each client as
+#   `verify`. It is the context a client builds for itself
+#   (httpx.create_ssl_context(): the default bundle, SSL_CERT_FILE /
+#   SSL_CERT_DIR honored), so nothing about the connection changes. A client
+#   per call stays: connections are not pooled across calls.
+_ssl_context: Optional[ssl.SSLContext] = None
+_ssl_context_lock = threading.Lock()
+
+
+def _shared_ssl_context() -> ssl.SSLContext:
+    global _ssl_context
+    with _ssl_context_lock:
+        if _ssl_context is None:
+            _ssl_context = httpx.create_ssl_context()
+        return _ssl_context
+
+
 @asynccontextmanager
 async def _http_stream(url: str, headers: Dict[str, str], body: Dict[str, Any], read_timeout: Optional[float] = None):
     """Open a streaming POST. The single seam tests patch to stub the network."""
     timeout = httpx.Timeout(read_timeout or HTTP_READ_TIMEOUT, connect=HTTP_CONNECT_TIMEOUT)
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    verify = _ssl_context or await asyncio.to_thread(_shared_ssl_context)
+    async with httpx.AsyncClient(timeout=timeout, verify=verify) as client:
         async with client.stream("POST", url, headers=headers, json=body) as response:
             yield response
 

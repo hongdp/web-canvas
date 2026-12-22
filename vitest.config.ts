@@ -17,7 +17,26 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       reporter: ['text', 'lcov'],
-      include: ['src/utils/**', 'src/store/persistence.ts', 'src/store/contentLoader.ts', 'src/store/versionMerge.ts']
+      include: [
+        'src/utils/**',
+        'src/store/persistence.ts',
+        'src/store/contentLoader.ts',
+        'src/store/versionMerge.ts',
+        'src/store/settingsPersistence.ts',
+        'src/store/documentSync.ts',
+        'src/store/syncRuntime.ts',
+        'src/hooks/chat/streamHandlers.ts',
+        'src/hooks/chat/serverRunEvents.ts',
+        'src/hooks/chat/selectionReplace.ts',
+        'src/hooks/chat/runRequest.ts',
+        'src/components/chatRows.ts',
+        'src/components/chatScroll.ts',
+        'src/components/selectionPublisher.ts',
+        'src/services/serverRuns.ts',
+        'src/services/plugins.ts',
+        'src/hooks/usePlugins.ts',
+        'src/components/PluginControls.tsx'
+      ]
     }
   }
 })

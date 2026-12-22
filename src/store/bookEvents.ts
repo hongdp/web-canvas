@@ -14,7 +14,8 @@ import type { CanvasDocument } from '../types/document'
 import type { ServerDocumentMeta } from './types'
 import { useAppStore } from './useAppStore'
 import { saveDocumentsToIndexedDB } from './persistence'
-import { CLIENT_ID, adoptServerChapter, mergeServerChapters } from './documentSync'
+import { CLIENT_ID, adoptServerChapter, chapterReplaceEpoch, chapterReplacePending, mergeServerChapters, stubFromServerMeta } from './documentSync'
+import { withAutoSavePaused } from './syncRuntime'
 import { normalizeBrParagraphs } from '../utils/convert'
 import { emitRunCatchUp, emitRunEvent } from './runEvents'
 import type { ServerRunEvent } from '../services/serverRuns'
@@ -26,6 +27,8 @@ export interface BookEvent {
   documentId?: string
   documentIds?: string[]
   revision?: number
+  /** A chapter's new title, when the write changed it (rename_chapter, the header input). */
+  title?: string
   clientId?: string | null
 }
 
@@ -36,14 +39,40 @@ export interface BookEventDeps {
 
 const docOf = (id: string) => useAppStore.getState().documents.find(d => d.id === id)
 
+/** How long one read of a resync (the book, or one chapter) may take. */
+export const RESYNC_READ_TIMEOUT_MS = 30_000
+
+/**
+ * GET `url` as JSON, or null when the server refuses it; rejects when the
+ * read takes longer than RESYNC_READ_TIMEOUT_MS.
+ *
+ * Problem: resyncs of a book share one pass (resyncBook), so a pass whose GET
+ *   never settled — a half-open connection after a phone slept or changed
+ *   networks — held every later resync of that book, the reconnect catch-up
+ *   and a run's `open` event included, until the request finally failed.
+ * Fix: each read is aborted after a time limit; the pass rejects, and the
+ *   pass asked for meanwhile runs. A timer of our own rather than
+ *   AbortSignal.timeout, which test clocks cannot advance.
+ */
+async function readJson(deps: BookEventDeps, url: string): Promise<unknown> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), RESYNC_READ_TIMEOUT_MS)
+  try {
+    const res = await (deps.fetchFn ?? fetch)(url, { signal: controller.signal })
+    if (!res.ok) return null
+    return await res.json()
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /** Fetch a chapter and adopt it, unless it holds an unsynced edit by then. */
 async function refetchChapter(id: string, deps: BookEventDeps): Promise<void> {
-  const res = await (deps.fetchFn ?? fetch)(`/api/books/${deps.bookId}/documents/${id}`)
-  if (!res.ok) return
-  const data = await res.json()
+  const data = await readJson(deps, `/api/books/${deps.bookId}/documents/${id}`) as { title?: string; content?: unknown; revision?: unknown } | null
+  if (!data) return
   // The user may have typed while the request was in flight.
   const now = docOf(id)
-  if (!now || now.unsynced || typeof data?.content !== 'string') return
+  if (!now || now.unsynced || typeof data.content !== 'string') return
   adoptServerChapter(id, {
     title: data.title,
     content: normalizeBrParagraphs(data.content),
@@ -51,29 +80,20 @@ async function refetchChapter(id: string, deps: BookEventDeps): Promise<void> {
   })
 }
 
-/**
- * Bring the book in line with the server: its chapter list and order, and
- * any loaded chapter whose revision moved. Used for structural events and
- * after a reconnect, when events may have been missed.
- */
-export async function resyncBook(deps: BookEventDeps): Promise<void> {
-  const res = await (deps.fetchFn ?? fetch)(`/api/books/${deps.bookId}`)
-  if (!res.ok) return
-  const server = await res.json()
+/** One pass of resyncBook: fetch the book, apply its list, refetch what moved. */
+async function resyncBookOnce(deps: BookEventDeps): Promise<void> {
+  const epoch = chapterReplaceEpoch(deps.bookId)
+  const server = await readJson(deps, `/api/books/${deps.bookId}`) as { documents?: unknown } | null
   if (!Array.isArray(server?.documents) || useAppStore.getState().activeBookId !== deps.bookId) return
+  // This tab replaced the chapter list after the read began, or the server
+  // does not hold the replacement yet: the list read is the one replaced.
+  if (chapterReplacePending(deps.bookId) || chapterReplaceEpoch(deps.bookId) !== epoch) return
   const local = useAppStore.getState().documents
   const localById = new Map(local.map(d => [d.id, d]))
   const stale: string[] = []
   const listed: CanvasDocument[] = server.documents.map((m: ServerDocumentMeta) => {
     const mine = localById.get(m.id)
-    if (!mine) {
-      return {
-        id: m.id, title: m.title, content: '', contentLoaded: false, createdAt: m.createdAt, updatedAt: m.updatedAt,
-        summary: m.summary ?? undefined, summaryContentHash: m.summaryContentHash ?? undefined,
-        ...(typeof m.revision === 'number' ? { revision: m.revision } : {}),
-        ...(m.pinned ? { pinned: true } : {})
-      }
-    }
+    if (!mine) return stubFromServerMeta(m)
     // The pin is metadata the server owns: another tab's change arrives here.
     const withPin = Boolean(m.pinned) === Boolean(mine.pinned) ? mine : { ...mine, pinned: Boolean(m.pinned) }
     if (typeof m.revision === 'number' && !mine.unsynced && mine.revision !== m.revision) {
@@ -84,12 +104,64 @@ export async function resyncBook(deps: BookEventDeps): Promise<void> {
   })
   const documents = mergeServerChapters(listed, local)
   const activeGone = !documents.some(d => d.id === useAppStore.getState().activeDocumentId)
+  // With the auto-save running: a changed `activeDocumentId` is this tab's
+  // own, and the save this schedules sends it.
   useAppStore.setState({
     documents,
     ...(activeGone && documents[0] ? { activeDocumentId: documents[0].id } : {})
   })
   saveDocumentsToIndexedDB(documents, true)
   await Promise.all(stale.map(id => refetchChapter(id, deps)))
+}
+
+/** The resync under way for a book, and whether another was asked for meanwhile. */
+interface RunningResync {
+  promise: Promise<void>
+  again: boolean
+  /** The latest request's deps: the pass that follows uses them. */
+  deps: BookEventDeps
+}
+const runningResyncs = new Map<string, RunningResync>()
+
+/**
+ * Bring the book in line with the server: its chapter list and order, and
+ * any loaded chapter whose revision moved. Used for structural events and
+ * after a reconnect, when events may have been missed.
+ *
+ * Problem: every structural event fetched the whole book (chapters,
+ *   versions, settings, the chat) on its own, so a run that created or
+ *   moved N chapters cost N overlapping GETs, applied in the order they
+ *   happened to arrive — an older answer landing last left a stale list.
+ * Fix: one pass per book at a time. A request made while a pass runs joins
+ *   it and asks for one more pass after it, which sees everything the
+ *   server did up to then; all of them resolve when that pass is done.
+ */
+export function resyncBook(deps: BookEventDeps): Promise<void> {
+  const running = runningResyncs.get(deps.bookId)
+  if (running) {
+    running.again = true
+    running.deps = deps
+    return running.promise
+  }
+  const entry: RunningResync = { promise: Promise.resolve(), again: false, deps }
+  runningResyncs.set(deps.bookId, entry)
+  entry.promise = (async () => {
+    try {
+      for (;;) {
+        entry.again = false
+        try {
+          await resyncBookOnce(entry.deps)
+        } catch (e) {
+          // A pass was asked for after this one: its outcome is the one that counts.
+          if (!entry.again) throw e
+        }
+        if (!entry.again) return
+      }
+    } finally {
+      runningResyncs.delete(deps.bookId)
+    }
+  })()
+  return entry.promise
 }
 
 /** Apply one event. Exported for tests. */
@@ -112,8 +184,14 @@ export async function applyBookEvent(event: BookEvent, deps: BookEventDeps): Pro
     if (doc.unsynced) return
     if (doc.revision !== undefined && event.revision !== undefined && doc.revision >= event.revision) return
     if (doc.contentLoaded === false) {
-      // Not loaded here: it loads fresh when opened. Keep the revision current.
-      useAppStore.setState(s => ({ documents: s.documents.map(d => d.id === doc.id ? { ...d, revision: event.revision } : d) }))
+      // Not loaded here: its text loads fresh when opened. Keep the revision
+      // current — and the title, which the sidebar shows now.
+      // Problem: a run renamed 17 chapters; the tab had loaded none of them,
+      //   so the sidebar kept every old title until the book was reloaded
+      //   (opening a chapter loads its text, not its title) (2026-11-25).
+      const title = typeof event.title === 'string' ? { title: event.title } : {}
+      // The server's own revision and title: nothing to save back.
+      withAutoSavePaused(() => useAppStore.setState(s => ({ documents: s.documents.map(d => d.id === doc.id ? { ...d, revision: event.revision, ...title } : d) })))
       return
     }
     return refetchChapter(doc.id, deps)

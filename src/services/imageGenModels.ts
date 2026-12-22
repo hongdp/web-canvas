@@ -5,8 +5,7 @@
  * per-provider ListModels discovery calls.
  */
 
-import type { ImageGenProvider } from './imageGen'
-import type { LLMProvider } from '../types/llm'
+import type { ImageGenProvider, LLMProvider } from '../types/llm'
 
 export type AspectRatio = '1:1' | '16:9' | '9:16' | '4:3' | '3:4'
 

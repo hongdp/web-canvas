@@ -10,7 +10,7 @@ import json
 import shutil
 from fastapi import HTTPException
 
-from server_config import CONTENT_DIR, sanitize_username, sanitize_id
+from server_config import CONTENT_DIR, sanitize_username, sanitize_id, write_json_atomic
 
 # ── Content file helpers ───────────────────────────────────────────────────────
 def _get_content_dir(username: str, book_id: str) -> str:
@@ -25,6 +25,16 @@ def _get_content_dir(username: str, book_id: str) -> str:
     os.makedirs(resolved, exist_ok=True)
     return resolved
 
+def _doc_path(username: str, book_id: str, doc_id: str) -> str:
+    """The file holding a chapter's text (its book's content directory is created if needed)."""
+    content_dir = _get_content_dir(username, book_id)
+    return os.path.join(content_dir, f"doc-{sanitize_id(doc_id, 'docId')}.json")
+
+def _ver_path(username: str, book_id: str, version_id: str) -> str:
+    """The file holding a version snapshot's text (its book's content directory is created if needed)."""
+    content_dir = _get_content_dir(username, book_id)
+    return os.path.join(content_dir, f"ver-{sanitize_id(version_id, 'versionId')}.json")
+
 def save_document_content(username: str, book_id: str, doc_id: str, content: str):
     """Save document content to a file, atomically.
 
@@ -35,23 +45,11 @@ def save_document_content(username: str, book_id: str, doc_id: str, content: str
     os.replace is atomic on the same filesystem, so a reader sees the old
     chapter or the new one, never a mix.
     """
-    content_dir = _get_content_dir(username, book_id)
-    safe_doc_id = sanitize_id(doc_id, "docId")
-    file_path = os.path.join(content_dir, f"doc-{safe_doc_id}.json")
-    tmp_path = f"{file_path}.tmp-{os.getpid()}"
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump({"content": content}, f, ensure_ascii=False)
-        os.replace(tmp_path, file_path)
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    write_json_atomic(_doc_path(username, book_id, doc_id), {"content": content}, ensure_ascii=False)
 
 def load_document_content(username: str, book_id: str, doc_id: str) -> str:
     """Load document content from file."""
-    content_dir = _get_content_dir(username, book_id)
-    safe_doc_id = sanitize_id(doc_id, "docId")
-    file_path = os.path.join(content_dir, f"doc-{safe_doc_id}.json")
+    file_path = _doc_path(username, book_id, doc_id)
     if os.path.exists(file_path):
         try:
             with open(file_path, "r", encoding="utf-8") as f:
@@ -63,25 +61,17 @@ def load_document_content(username: str, book_id: str, doc_id: str) -> str:
 
 def delete_document_content(username: str, book_id: str, doc_id: str):
     """Delete a document content file."""
-    content_dir = _get_content_dir(username, book_id)
-    safe_doc_id = sanitize_id(doc_id, "docId")
-    file_path = os.path.join(content_dir, f"doc-{safe_doc_id}.json")
+    file_path = _doc_path(username, book_id, doc_id)
     if os.path.exists(file_path):
         os.remove(file_path)
 
 def save_version_content(username: str, book_id: str, version_id: str, content: str):
-    """Save version snapshot content to a file."""
-    content_dir = _get_content_dir(username, book_id)
-    safe_ver_id = sanitize_id(version_id, "versionId")
-    file_path = os.path.join(content_dir, f"ver-{safe_ver_id}.json")
-    with open(file_path, "w", encoding="utf-8") as f:
-        json.dump({"content": content}, f, ensure_ascii=False)
+    """Save version snapshot content to a file, atomically (as save_document_content does)."""
+    write_json_atomic(_ver_path(username, book_id, version_id), {"content": content}, ensure_ascii=False)
 
 def load_version_content(username: str, book_id: str, version_id: str) -> str:
     """Load version snapshot content from file."""
-    content_dir = _get_content_dir(username, book_id)
-    safe_ver_id = sanitize_id(version_id, "versionId")
-    file_path = os.path.join(content_dir, f"ver-{safe_ver_id}.json")
+    file_path = _ver_path(username, book_id, version_id)
     if os.path.exists(file_path):
         try:
             with open(file_path, "r", encoding="utf-8") as f:
@@ -90,6 +80,12 @@ def load_version_content(username: str, book_id: str, version_id: str) -> str:
         except Exception:
             return ""
     return ""
+
+def delete_version_content(username: str, book_id: str, version_id: str):
+    """Delete a version snapshot content file."""
+    file_path = _ver_path(username, book_id, version_id)
+    if os.path.exists(file_path):
+        os.remove(file_path)
 
 def delete_book_content_dir(username: str, book_id: str):
     """Delete the entire content directory for a book."""

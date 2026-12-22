@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { schedulePendingSave, clearPendingSave } from '../syncRuntime'
+import { schedulePendingSave, clearPendingSave, getIsInitialized, setIsInitialized, withAutoSavePaused, trackSaveFlush, waitForSaveFlush } from '../syncRuntime'
 
 // A pure debounce resets on every call, and a stream calls this on every
 // chunk — tens of times a second. The timer never expired, so nothing was
@@ -63,5 +63,60 @@ describe('schedulePendingSave', () => {
     schedulePendingSave(save, 3000)
     vi.advanceTimersByTime(3000)
     expect(save.mock.calls.length).toBe(duringStream + 1)
+  })
+})
+
+describe('withAutoSavePaused', () => {
+  afterEach(() => setIsInitialized(false))
+
+  it('switches the auto-save off for the callback only, and returns its result', () => {
+    setIsInitialized(true)
+    const seen = withAutoSavePaused(() => getIsInitialized())
+    expect(seen).toBe(false)
+    expect(getIsInitialized()).toBe(true)
+  })
+
+  it('leaves the auto-save off when it was off already', () => {
+    setIsInitialized(false)
+    withAutoSavePaused(() => {})
+    expect(getIsInitialized()).toBe(false)
+  })
+
+  // A malformed book answer throwing mid-swap used to leave the flag off, and
+  // nothing was saved for the rest of the session.
+  it('switches the auto-save back on when the callback throws', () => {
+    setIsInitialized(true)
+    expect(() => withAutoSavePaused(() => { throw new Error('malformed answer') })).toThrow('malformed answer')
+    expect(getIsInitialized()).toBe(true)
+  })
+
+  it('nests: the inner pause ending does not end the outer one', () => {
+    setIsInitialized(true)
+    withAutoSavePaused(() => {
+      withAutoSavePaused(() => {})
+      expect(getIsInitialized()).toBe(false)
+    })
+    expect(getIsInitialized()).toBe(true)
+  })
+})
+
+describe('trackSaveFlush / waitForSaveFlush', () => {
+  it('waits for an in-flight flush and resolves cleanly even if it fails', async () => {
+    vi.useRealTimers()
+    let release!: () => void
+    const p = new Promise<void>(resolve => { release = resolve })
+    trackSaveFlush(p)
+
+    let done = false
+    const waiter = waitForSaveFlush().then(() => { done = true })
+    await Promise.resolve()
+    expect(done).toBe(false)
+
+    release()
+    await waiter
+    expect(done).toBe(true)
+
+    trackSaveFlush(Promise.reject(new Error('network')))
+    await expect(waitForSaveFlush()).resolves.toBeUndefined()
   })
 })

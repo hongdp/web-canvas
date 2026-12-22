@@ -20,7 +20,9 @@ export interface UiSlice {
 
   // Selection & editor integration for inline diff review
   selectedText: string
-  setSelectedText: (text: string) => void
+  /** Chapter that owns `selectedText`, or null when none / seeded directly. */
+  selectedDocumentId: string | null
+  setSelectedText: (text: string, documentId?: string | null) => void
   activeEditor: Editor | null
   setActiveEditor: (editor: Editor | null) => void
 
@@ -56,7 +58,12 @@ export const createUiSlice: StateCreator<AppState, [], [], UiSlice> = (set) => (
 
   // Selection & editor state implementation
   selectedText: '',
-  setSelectedText: (text) => set({ selectedText: text }),
+  selectedDocumentId: null,
+  setSelectedText: (text, documentId) => set((state) => {
+    const nextDocId = text ? (documentId !== undefined ? documentId : state.activeDocumentId) : null
+    if (state.selectedText === text && state.selectedDocumentId === nextDocId) return state
+    return { selectedText: text, selectedDocumentId: nextDocId }
+  }),
   activeEditor: null,
   setActiveEditor: (editor) => set({ activeEditor: editor }),
 })

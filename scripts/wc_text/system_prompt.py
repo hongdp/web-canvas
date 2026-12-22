@@ -1,16 +1,16 @@
-"""Port of src/utils/systemPrompt.ts — buildChatSystemPrompt.
+"""The chat system prompt: build_chat_system_prompt (Python-owned; formerly
+src/utils/systemPrompt.ts).
 
-The fixed texts come from data/prompt_texts.json, written from the TypeScript
-constants by src/parity/__tests__/parity.test.ts (`promptTexts`). The
+The fixed texts are data: data/prompt_texts.json, edited there directly. The
 assembly — which sections, in what order, with the user's preset between
-them — is ported here. One source for the bytes: a one-character drift would
+them — is here. One source for the bytes: a one-character drift would
 cost every cached prefix on grok.
 """
 import json
 import os
 from typing import Dict, Optional
 
-from .llm_context import _js_trim
+from .jsstr import js_trim as _js_trim
 
 _DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "prompt_texts.json")
 _texts: Optional[Dict] = None

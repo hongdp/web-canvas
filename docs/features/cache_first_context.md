@@ -147,7 +147,7 @@ immediately; the plan pays the one-turn re-prefill without comment.
 
 What remains of the mechanism:
 
-- `planLedgerTurn` still *prices* every drop (`resendChars`, `resentIds`) —
+- `plan_ledger_turn` (`wc_text/context_ledger.py`) still *prices* every drop (`resendChars`, `resentIds`) —
   the arithmetic is tested and available should a non-blocking indicator ever
   want to show it.
 - `planKeepingRemoved` (the "keep it anyway" branch) and the `requiresConsent`
@@ -233,7 +233,8 @@ Measured, not asserted:
 Landed:
 
 - `utils/contextLedger.ts` — the planner, pure and tested 18 ways. Append-only,
-  insertion-ordered, longest-valid-prefix on any removal.
+  insertion-ordered, longest-valid-prefix on any removal. (Its TypeScript copy
+  was removed on 2026-12-03: the planner is `wc_text/context_ledger.py`.)
 - `hooks/chat/dynamicContext.ts` — split into `buildLedgerMessages` (the stable
   block, injected before the history as a `cacheHint` user/assistant pair) and
   `buildVolatileTail` (chapter index + active document).
@@ -334,7 +335,7 @@ it **first** — the most expensive position, since removing an entry re-sends
 everything after it — while it is in fact the most frequently edited document
 in the book. Workflow B then paid for the whole ledger every time.
 
-`orderAdmissionsByStability` sorts by `updatedAt` instead, oldest first, with
+`order_admissions_by_stability` (`wc_text/context_ledger.py`) sorts by `updatedAt` instead, oldest first, with
 book distance only as a tie-break. Finished chapters lead; the outline sinks to
 the end, where invalidating it costs nothing but itself. Measured in the tests:
 workflow B re-sends 500 characters instead of 18,000.
@@ -355,9 +356,10 @@ everything after it, and append the outline at the end. Step 1 hit only 9% of
 its prompt tokens in the cache, and the first token arrived after 20.4 s. The ledger order confirms the cut: the outline moved from 4th place to
 last.
 
-**The rule now** (`planLedgerTurn` with `options.render`):
+**The rule now** (`plan_ledger_turn` with the `render` option,
+`wc_text/context_ledger.py`):
 - **Append, don't cut.** An edited chapter keeps its old copy where it is,
-  byte for byte (`LedgerEntry.text` stores the exact block that was sent).
+  byte for byte (a ledger entry's `text` stores the exact block that was sent).
   Its new version is appended with the header "(UPDATED — this version
   replaces the earlier copy of this chapter above; disregard that one)". The
   old copy is marked `stale`; that is metadata only, and its bytes do not

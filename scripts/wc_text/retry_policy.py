@@ -1,6 +1,8 @@
-"""Port of src/utils/retryPolicy.ts — when a failed model call is sent again, and how long to wait."""
+"""When a failed model call is sent again, and how long to wait (Python-owned; formerly src/utils/retryPolicy.ts)."""
 import re
 from typing import Optional
+
+from .jsstr import js_round
 
 MAX_TRANSPORT_RETRIES = 4
 MAX_RETRY_DELAY_MS = 30_000
@@ -32,15 +34,9 @@ def parse_retry_after(value: Optional[str]) -> Optional[float]:
 
 def retry_delay_ms(attempt: int, retry_after_seconds: Optional[float]) -> int:
     if retry_after_seconds is not None and retry_after_seconds > 0:
-        return min(_js_round(retry_after_seconds * 1000), MAX_RETRY_DELAY_MS)
+        return min(js_round(retry_after_seconds * 1000), MAX_RETRY_DELAY_MS)
     return min(_BASE_DELAY_MS * 2 ** max(0, attempt - 1), MAX_RETRY_DELAY_MS)
 
 
 def with_jitter(ms: float, unit: float) -> int:
-    return _js_round(ms * (0.8 + 0.4 * min(max(unit, 0), 1)))
-
-
-def _js_round(x: float) -> int:
-    """Math.round: halves round up (Python's round() rounds them to even)."""
-    import math
-    return int(math.floor(x + 0.5))
+    return js_round(ms * (0.8 + 0.4 * min(max(unit, 0), 1)))

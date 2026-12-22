@@ -6,10 +6,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createElement, act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-
-vi.mock('../../services/llm', () => ({ streamLLM: vi.fn() }))
-vi.mock('../../services/chapterSummaries', () => ({ enqueueStaleSummaryRefreshes: vi.fn() }))
-
 import { Editor } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
 import { useChatLLM } from '../useChatLLM'
@@ -17,22 +13,31 @@ import { useAppStore, isEditLocked } from '../../store/useAppStore'
 import { emitRunCatchUp, emitRunEvent } from '../../store/runEvents'
 import { CLIENT_ID, recordServerCopy, serverCopies } from '../../store/documentSync'
 import { isSilentPreview } from '../chat/selectionReplace'
+import { createSelectionPublisher, SELECTION_SETTLE_MS } from '../../components/selectionPublisher'
 import type { ServerRunSummary } from '../../services/serverRuns'
 
-interface Harness { current: ReturnType<typeof useChatLLM>; unmount: () => void }
+interface Harness {
+  current: ReturnType<typeof useChatLLM>
+  unmount: () => void
+  /** Hand the hook another editor instance, as App does when a chapter switch remounts the Editor. */
+  setEditor: (editor: unknown) => void
+}
 
 function renderChatHook(editor: unknown = null): Harness {
   const harness = { current: null as unknown as ReturnType<typeof useChatLLM> } as Harness
+  // Stable identities: the probe re-renders when the editor prop changes.
+  const props = { setUploadedImages: vi.fn(), setIsChatExpanded: vi.fn(), forceSave: vi.fn(), setSaveStatus: vi.fn() }
+  let activeEditor = editor
   const Probe = () => {
     harness.current = useChatLLM({
-      activeEditor: editor as never, selectedText: '', uploadedImages: images, setUploadedImages: vi.fn(),
-      layoutMode: 'landscape', setIsChatExpanded: vi.fn(), forceSave: vi.fn(), setSaveStatus: vi.fn()
+      activeEditor: activeEditor as never, uploadedImages: images, layoutMode: 'landscape', ...props
     })
     return null
   }
   let root: Root
   act(() => { root = createRoot(document.createElement('div')); root.render(createElement(Probe)) })
   harness.unmount = () => act(() => root.unmount())
+  harness.setEditor = next => { activeEditor = next; act(() => root.render(createElement(Probe))) }
   return harness
 }
 
@@ -62,8 +67,10 @@ const images: string[] = []
 /** Every request, in order: "<METHOD> <url>". */
 const calls: string[] = []
 let listed: { runs: unknown[]; queueHeld: boolean } = { runs: [], queueHeld: false }
-let nextRun: (body: { assistantMessageId: string; userMessageId: string }) => ServerRunSummary = body =>
+const runningRun = (body: { assistantMessageId: string; userMessageId: string }): ServerRunSummary =>
   summary({ assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId })
+/** What POST /runs answers; a test may replace it. */
+let nextRun = runningRun
 
 let savedProvider: string
 beforeEach(() => {
@@ -73,6 +80,7 @@ beforeEach(() => {
   activeJobs = []
   single = null
   images.length = 0
+  nextRun = runningRun
   serverCopies.clear()
   listed = { runs: [], queueHeld: false }
   vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -98,7 +106,7 @@ beforeEach(() => {
   }))
   savedProvider = useAppStore.getState().activeProvider
   const s = useAppStore.getState()
-  useAppStore.setState({ reviewEdits: true,
+  useAppStore.setState({ reviewEdits: true, selectedText: '', selectedDocumentId: null,
     user: { username: 'alice' }, activeBookId: 'book-1', csrfToken: 'tok',
     documents: [doc('doc-1', '第一章', '<p>原文。</p>'), doc('doc-2', '第二章', '<p>二。</p>')],
     activeDocumentId: 'doc-1',
@@ -352,6 +360,82 @@ describe('a turn', () => {
     h.unmount()
   })
 
+  // Stop or Remove on a queued turn ends THAT run; the server says so with a
+  // `finished` event while the first run is still writing.
+  it('keeps streaming and the chapter locks when a run it does not follow finishes', async () => {
+    const h = renderChatHook(stubEditor('<p>原文。</p>').editor)
+    await act(async () => { await h.current.handleSendMessage(undefined, '第一条') })
+    await flush()
+    const first = bubble().id
+    act(() => { emitRunEvent({ type: 'run', kind: 'started', runId: 'run-1', run: summary({ assistantMessageId: first }) }) })
+    act(() => { emitRunEvent({ type: 'run', kind: 'lock', runId: 'run-1', documentIds: ['doc-1'] }) })
+    nextRun = body => summary({ id: 'run-2', status: 'queued', assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId })
+    images.push('data:image/png;base64,AAAA')
+    await act(async () => { await h.current.handleSendMessage(undefined, '第二条') })
+    await flush()
+    const second = bubble().id
+    expect(second).not.toBe(first)
+    const locked = useAppStore.getState().editLockedIds
+
+    act(() => {
+      emitRunEvent({ type: 'run', kind: 'finished', runId: 'run-2', status: 'stopped', run: summary({ id: 'run-2', status: 'stopped', assistantMessageId: second }),
+        result: { content: '⏹️ Stopped.', record: { status: 'stopped', steps: 0, trace: [], touched: [], timeline: [] } } })
+    })
+    // The queued turn's bubble is settled; the running turn keeps its Stop button and its locks.
+    expect(bubble().content).toBe('⏹️ Stopped.')
+    expect(useAppStore.getState().isStreaming).toBe(true)
+    expect(useAppStore.getState().editLockedIds).toEqual(locked)
+    expect(isEditLocked(useAppStore.getState(), 'doc-1')).toBe(true)
+    // ...and still renders its run: a later lock event is published.
+    act(() => { emitRunEvent({ type: 'run', kind: 'lock', runId: 'run-1', documentIds: ['doc-1', 'doc-2'] }) })
+    expect(isEditLocked(useAppStore.getState(), 'doc-2')).toBe(true)
+
+    act(() => {
+      emitRunEvent({ type: 'run', kind: 'finished', runId: 'run-1', status: 'done', run: summary({ status: 'done', assistantMessageId: first }),
+        result: { content: '写完了。', record: { status: 'done', steps: 1, trace: [], touched: [], timeline: [] } } })
+    })
+    expect(useAppStore.getState().isStreaming).toBe(false)
+    expect(useAppStore.getState().editLockedIds).toBeNull()
+    expect(isEditLocked(useAppStore.getState(), 'doc-1')).toBe(false)
+    h.unmount()
+  })
+
+  // A tab that follows no run (it only watches) still ends its streaming
+  // flag on any run's finish, as before.
+  it('clears a streaming flag left on a tab that follows no run when a run finishes', async () => {
+    const h = renderChatHook()
+    await flush()
+    act(() => { useAppStore.getState().setStreaming(true) })
+    act(() => {
+      emitRunEvent({ type: 'run', kind: 'finished', runId: 'run-9', status: 'stopped', run: summary({ id: 'run-9', status: 'stopped' }),
+        result: { content: '⏹️ Stopped.', record: { status: 'stopped', steps: 0, trace: [], touched: [], timeline: [] } } })
+    })
+    expect(useAppStore.getState().isStreaming).toBe(false)
+    h.unmount()
+  })
+
+  // One store write per provider delta re-rendered the whole app while a
+  // chapter streamed inside its <canvas> block, for a bubble that did not change.
+  it('writes the chat to the store only when a delta changes the bubble', async () => {
+    const h = renderChatHook(stubEditor('<p>原文。</p>').editor)
+    await act(async () => { await h.current.handleSendMessage(undefined, '写第一章') })
+    await flush()
+    act(() => { emitRunEvent({ type: 'run', kind: 'started', runId: 'run-1', run: summary({ assistantMessageId: bubble().id }) }) })
+    act(() => { emitRunEvent({ type: 'run', kind: 'delta', runId: 'run-1', text: '好的。\n<canvas><p>新' }) })
+    const writes = vi.fn()
+    const off = useAppStore.subscribe(writes)
+    const before = useAppStore.getState().messages
+    act(() => { emitRunEvent({ type: 'run', kind: 'delta', runId: 'run-1', text: '文</p><p>原文' }) })
+    act(() => { emitRunEvent({ type: 'run', kind: 'delta', runId: 'run-1', text: '。</p>' }) })
+    expect(writes).not.toHaveBeenCalled()
+    expect(useAppStore.getState().messages).toBe(before)
+    act(() => { emitRunEvent({ type: 'run', kind: 'progress', runId: 'run-1', line: '✍️ #1 … 12 chars' }) })
+    expect(writes).toHaveBeenCalledTimes(1)
+    expect(bubble().agent?.live).toBe('好的。\n\n✍️ #1 … 12 chars')
+    off()
+    h.unmount()
+  })
+
   it('stops a server run: keeps the draft on screen, tells the server, settles on its finish', async () => {
     const stub = stubEditor('<p>原文。</p>')
     const h = renderChatHook(stub.editor)
@@ -410,18 +494,239 @@ describe('a turn', () => {
     h.unmount()
   })
 
-  it('spends the selection a finished turn rewrote, so the next message does not send it again', async () => {
-    // 2026-10-25: the stale selection came back with the next message; that turn's rewrite went nowhere.
-    useAppStore.getState().setSelectedText('原文')
-    const run = summary({ selectedText: '原文', clientId: CLIENT_ID })
-    nextRun = body => ({ ...run, assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId })
-    const h = renderChatHook(stubEditor('<p>原文。</p>').editor)
-    await act(async () => { await h.current.handleSendMessage(undefined, '改写选中') })
-    await flush()
-    act(() => { emitRunEvent({ type: 'run', kind: 'finished', runId: 'run-1', status: 'done', run: { ...run, status: 'done', assistantMessageId: bubble().id },
-      result: { content: '改好了。', record: { status: 'done', steps: 1, trace: [], touched: [], timeline: [] } } }) })
-    expect(useAppStore.getState().selectedText).toBe('')
-    h.unmount()
+  describe('the selection a turn was sent with', () => {
+    const selectionRun = summary({ selectedText: '原文', clientId: CLIENT_ID })
+    const send = async (editor: unknown) => {
+      useAppStore.getState().setSelectedText('原文')
+      nextRun = body => ({ ...selectionRun, assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId })
+      const h = renderChatHook(editor)
+      await act(async () => { await h.current.handleSendMessage(undefined, '改写选中') })
+      await flush()
+      act(() => { emitRunEvent({ type: 'run', kind: 'started', runId: 'run-1', run: { ...selectionRun, assistantMessageId: bubble().id } }) })
+      return h
+    }
+    const finish = (status: 'done' | 'error' | 'stopped', touched: Array<{ documentId: string; kind: 'selection' | 'edits' }>, content = '改好了。') => act(() => {
+      emitRunEvent({ type: 'run', kind: 'finished', runId: 'run-1', status, run: { ...selectionRun, status, assistantMessageId: bubble().id },
+        result: { content, record: { status: status === 'stopped' ? 'stopped' : 'done', steps: 1, trace: [],
+          touched: touched.map(t => ({ ...t, titleAtRun: '第一章', changes: 1, failed: 0 })), timeline: [] } } })
+    })
+
+    it('is spent by a turn that rewrote it, so the next message does not send it again', async () => {
+      // The stale selection came back with the next message; that turn's rewrite went nowhere.
+      const h = await send(stubEditor('<p>原文。</p>').editor)
+      finish('done', [{ documentId: 'doc-1', kind: 'selection' }])
+      expect(useAppStore.getState().selectedText).toBe('')
+      h.unmount()
+    })
+
+    it('stays selected when the turn ended in an error with nothing written', async () => {
+      // A provider that declined to answer ended the turn; the same message sent again must carry the selection.
+      const h = await send(stubEditor('<p>原文。</p>').editor)
+      finish('error', [], '⚠️ The provider declined to answer.')
+      expect(useAppStore.getState().selectedText).toBe('原文')
+      await act(async () => { await h.current.handleSendMessage(undefined, '改写选中') })
+      await flush()
+      expect((posted.at(-1)?.body as { selectedText?: string }).selectedText).toBe('原文')
+      h.unmount()
+    })
+
+    it('stays selected when the turn finished without a selection write', async () => {
+      const h = await send(stubEditor('<p>原文。</p>').editor)
+      finish('done', [{ documentId: 'doc-2', kind: 'edits' }])
+      expect(useAppStore.getState().selectedText).toBe('原文')
+      h.unmount()
+    })
+
+    it('stays selected when the turn was stopped before the rewrite', async () => {
+      const h = await send(stubEditor('<p>原文。</p>').editor)
+      act(() => { h.current.handleStopGeneration() })
+      finish('stopped', [], '⏹️ Stopped.')
+      expect(useAppStore.getState().selectedText).toBe('原文')
+      expect(bubble().content).toBe('⏹️ Stopped.')
+      h.unmount()
+    })
+
+    const realEditor = () => new Editor({ element: document.createElement('div'), extensions: [StarterKit], content: '<p>原文。</p>' })
+
+    // The server refuses a selection rewrite whose reply was cut off mid-rewrite: nothing is stored, and the
+    // step ends. The half rewrite the preview painted must leave the editor; nothing reaches the store.
+    it('puts the stored text back when the step that previewed the rewrite wrote nothing', async () => {
+      const editor = realEditor()
+      const h = await send(editor)
+      // Longer than the selection: the preview's end lies past where the selected text ended.
+      act(() => { emitRunEvent({ type: 'run', kind: 'preview_selection', runId: 'run-1', documentId: 'doc-1', html: '<p>新的正文</p>' }) })
+      expect(editor.getHTML()).toBe('<p>新的正文。</p>')
+      // The step settles the preview after a delay (the document event's refetch lands first): run that delay on fake timers.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        act(() => { emitRunEvent({ type: 'run', kind: 'step', runId: 'run-1', record: { status: 'running', steps: 1, trace: ['⚠️ selection rewrite: cut off'], touched: [], timeline: [] } }) })
+        expect(editor.getHTML()).toBe('<p>新的正文。</p>')
+        act(() => { vi.advanceTimersByTime(400) })
+      } finally {
+        vi.useRealTimers()
+      }
+      expect(editor.getHTML()).toBe('<p>原文。</p>')
+      const stored = useAppStore.getState().documents.find(d => d.id === 'doc-1')!
+      expect(stored.content).toBe('<p>原文。</p>')
+      expect(stored.unsynced).toBeFalsy()
+      // A second attempt in the same turn previews over the settled text, not at the old preview's offsets.
+      act(() => { emitRunEvent({ type: 'run', kind: 'preview_selection', runId: 'run-1', documentId: 'doc-1', html: '<p>新文</p>' }) })
+      expect(editor.getHTML()).toBe('<p>新文。</p>')
+      finish('error', [], '⚠️ The step failed.')
+      expect(editor.getHTML()).toBe('<p>原文。</p>')
+      expect(useAppStore.getState().documents.find(d => d.id === 'doc-1')?.content).toBe('<p>原文。</p>')
+      expect(useAppStore.getState().selectedText).toBe('原文')
+      editor.destroy()
+      h.unmount()
+    })
+
+    it('puts the stored text back when the run ends right after the refused rewrite', async () => {
+      const editor = realEditor()
+      const h = await send(editor)
+      act(() => { emitRunEvent({ type: 'run', kind: 'preview_selection', runId: 'run-1', documentId: 'doc-1', html: '<p>半截</p>' }) })
+      finish('error', [], '⚠️ The reply was cut off.')
+      expect(editor.getHTML()).toBe('<p>原文。</p>')
+      expect(useAppStore.getState().documents.find(d => d.id === 'doc-1')?.unsynced).toBeFalsy()
+      editor.destroy()
+      h.unmount()
+    })
+
+    // App keys the Editor by chapter: switching away and back mounts a new editor on the stored text.
+    it('relocates the selection in an editor a chapter switch remounted, never at the old editor\'s offsets', async () => {
+      useAppStore.setState({ documents: [doc('doc-1', '第一章', '<p>原文。</p><p>改过。</p>'), doc('doc-2', '第二章', '<p>二。</p>')] })
+      const editorOn = (content: string) => new Editor({ element: document.createElement('div'), extensions: [StarterKit], content })
+      const first = editorOn('<p>原文。</p><p>改过。</p>')
+      const h = await send(first)
+      // Longer than the selection: in the first editor the preview ends past where the selected text ended.
+      act(() => { emitRunEvent({ type: 'run', kind: 'preview_selection', runId: 'run-1', documentId: 'doc-1', html: '<p>新的正文</p>' }) })
+      expect(first.getHTML()).toBe('<p>新的正文。</p><p>改过。</p>')
+      act(() => { useAppStore.getState().setActiveDocumentId('doc-2') })
+      first.destroy()
+      const away = editorOn('<p>二。</p>')
+      h.setEditor(away)
+      act(() => { useAppStore.getState().setActiveDocumentId('doc-1') })
+      away.destroy()
+      const back = editorOn(useAppStore.getState().documents.find(d => d.id === 'doc-1')!.content)
+      h.setEditor(back)
+      act(() => { emitRunEvent({ type: 'run', kind: 'preview_selection', runId: 'run-1', documentId: 'doc-1', html: '<p>新文</p>' }) })
+      expect(back.getHTML()).toBe('<p>新文。</p><p>改过。</p>')
+      act(() => { h.current.handleStopGeneration() })
+      // What Stop saves keeps everything after the selection.
+      expect(useAppStore.getState().documents.find(d => d.id === 'doc-1')?.content).toBe('<p>新文。</p><p>改过。</p>')
+      back.destroy()
+      h.unmount()
+    })
+
+    // The editor's own selection handler (Editor.tsx), so the preview's transactions reach it as they do in the app.
+    const publishingEditor = (content = '<p>原文。</p>') => {
+      const publisher = createSelectionPublisher(text => useAppStore.getState().setSelectedText(text))
+      return new Editor({ element: document.createElement('div'), extensions: [StarterKit], content, onSelectionUpdate: publisher.onSelectionUpdate })
+    }
+    const settleSelection = () => act(async () => { await new Promise(resolve => setTimeout(resolve, SELECTION_SETTLE_MS + 50)) })
+
+    it('stays selected when the turn ended in an error after its preview painted', async () => {
+      const editor = publishingEditor()
+      act(() => { editor.commands.setTextSelection({ from: 1, to: 3 }) })
+      await settleSelection()
+      const h = await send(editor)
+      act(() => { emitRunEvent({ type: 'run', kind: 'preview_selection', runId: 'run-1', documentId: 'doc-1', html: '<p>新的正文</p>' }) })
+      expect(editor.getHTML()).toBe('<p>新的正文。</p>')
+      // Past the publish delay: a selection the preview moved would have been published by now.
+      await settleSelection()
+      expect(useAppStore.getState().selectedText).toBe('原文')
+      finish('error', [], '⚠️ The reply was cut off.')
+      expect(editor.getHTML()).toBe('<p>原文。</p>')
+      expect(useAppStore.getState().selectedText).toBe('原文')
+      await act(async () => { await h.current.handleSendMessage(undefined, '改写选中') })
+      await flush()
+      expect((posted.at(-1)?.body as { selectedText?: string }).selectedText).toBe('原文')
+      editor.destroy()
+      h.unmount()
+    })
+
+    // The settle is silent only for the turn's own selection: a selection the user made inside the
+    // previewed chapter is gone from the chapter once the stored text is back, so the store lets go of it.
+    it('is cleared when the settle collapses a selection the user made inside a whole-chapter preview', async () => {
+      const editor = publishingEditor()
+      const run = summary({ clientId: CLIENT_ID })
+      nextRun = body => ({ ...run, assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId })
+      const h = renderChatHook(editor)
+      await act(async () => { await h.current.handleSendMessage(undefined, '继续') })
+      await flush()
+      act(() => { emitRunEvent({ type: 'run', kind: 'started', runId: 'run-1', run: { ...run, assistantMessageId: bubble().id } }) })
+      act(() => { emitRunEvent({ type: 'run', kind: 'preview', runId: 'run-1', documentId: 'doc-1', html: '<p>新的正文</p>' }) })
+      expect(editor.getHTML()).toBe('<p>新的正文</p>')
+      act(() => { editor.commands.setTextSelection({ from: 1, to: 5 }) })
+      await settleSelection()
+      expect(useAppStore.getState().selectedText).toBe('新的正文')
+      act(() => {
+        emitRunEvent({ type: 'run', kind: 'finished', runId: 'run-1', status: 'error', run: { ...run, status: 'error', assistantMessageId: bubble().id },
+          result: { content: '⚠️ The step failed.', record: { status: 'done', steps: 1, trace: [], touched: [], timeline: [] } } })
+      })
+      expect(editor.getHTML()).toBe('<p>原文。</p>')
+      expect(editor.state.selection.empty).toBe(true)
+      expect(useAppStore.getState().selectedText).toBe('')
+      await act(async () => { await h.current.handleSendMessage(undefined, '继续') })
+      await flush()
+      expect((posted.at(-1)?.body as { selectedText?: string }).selectedText ?? '').toBe('')
+      editor.destroy()
+      h.unmount()
+    })
+
+    it('keeps a selection the user made in another, editable chapter during the run', async () => {
+      const first = publishingEditor()
+      act(() => { first.commands.setTextSelection({ from: 1, to: 3 }) })
+      await settleSelection()
+      const h = await send(first)
+      act(() => { emitRunEvent({ type: 'run', kind: 'preview_selection', runId: 'run-1', documentId: 'doc-1', html: '<p>新的正文</p>' }) })
+      act(() => { useAppStore.getState().setActiveDocumentId('doc-2') })
+      first.destroy()
+      const other = publishingEditor('<p>二。</p>')
+      h.setEditor(other)
+      act(() => { other.commands.setTextSelection({ from: 1, to: 3 }) })
+      await settleSelection()
+      expect(useAppStore.getState().selectedText).toBe('二。')
+      act(() => { emitRunEvent({ type: 'run', kind: 'preview_selection', runId: 'run-1', documentId: 'doc-1', html: '<p>新文</p>' }) })
+      finish('error', [], '⚠️ The step failed.')
+      await settleSelection()
+      expect(other.getHTML()).toBe('<p>二。</p>')
+      expect(other.state.selection.empty).toBe(false)
+      expect(useAppStore.getState().selectedText).toBe('二。')
+      other.destroy()
+      h.unmount()
+    })
+
+    it('stays selected when Stop keeps another chapter\'s preview', async () => {
+      const editor = realEditor()
+      const h = await send(editor)
+      act(() => { emitRunEvent({ type: 'run', kind: 'preview_selection', runId: 'run-1', documentId: 'doc-1', html: '<p>半截</p>' }) })
+      act(() => { useAppStore.getState().setActiveDocumentId('doc-2') })
+      editor.commands.setContent('<p>二。</p>', { emitUpdate: false })
+      act(() => { emitRunEvent({ type: 'run', kind: 'preview', runId: 'run-1', documentId: 'doc-2', html: '<p>新文</p>' }) })
+      act(() => { h.current.handleStopGeneration() })
+      finish('stopped', [], '⏹️ Stopped.')
+      expect(useAppStore.getState().documents.find(d => d.id === 'doc-2')?.content).toBe('<p>新文</p>')
+      expect(useAppStore.getState().documents.find(d => d.id === 'doc-1')?.content).toBe('<p>原文。</p>')
+      expect(useAppStore.getState().selectedText).toBe('原文')
+      editor.destroy()
+      h.unmount()
+    })
+
+    it('Stop keeps a half-streamed selection rewrite as one undo step in the store, and spends the selection', async () => {
+      const editor = realEditor()
+      const h = await send(editor)
+      act(() => { emitRunEvent({ type: 'run', kind: 'preview_selection', runId: 'run-1', documentId: 'doc-1', html: '<p>半截</p>' }) })
+      act(() => { h.current.handleStopGeneration() })
+      expect(editor.getHTML()).toBe('<p>半截。</p>')
+      expect(useAppStore.getState().documents.find(d => d.id === 'doc-1')?.content).toBe('<p>半截。</p>')
+      finish('stopped', [], '⏹️ Stopped.')
+      expect(bubble().content).toContain('partial draft was kept')
+      expect(useAppStore.getState().selectedText).toBe('')
+      act(() => { editor.commands.undo() })
+      expect(editor.getHTML()).toBe('<p>原文。</p>')
+      editor.destroy()
+      h.unmount()
+    })
   })
 
   // The run reads the stored book; an edit still inside the save debounce
@@ -486,6 +791,161 @@ describe('a turn', () => {
     expect(posted.filter(p => p.url === '/api/books/book-1/runs')).toHaveLength(2)
     expect(useAppStore.getState().messages.at(-1)?.role).toBe('assistant')
     expect(useAppStore.getState().messages.at(-2)).toMatchObject({ role: 'user', content: '再来一章' })
+    h.unmount()
+  })
+
+  it('queues a quick action with another chapter\'s selection instead of steering the running turn, even if the user switches back', async () => {
+    useAppStore.getState().setSelectedText('原文', 'doc-1')
+    nextRun = body => summary({ assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId, activeDocumentId: 'doc-1', selectedText: '原文', clientId: CLIENT_ID })
+    const h = renderChatHook(stubEditor('<p>原文。</p>').editor)
+    await act(async () => { await h.current.handleSendMessage(undefined, '改写选中') })
+    await flush()
+    act(() => { emitRunEvent({ type: 'run', kind: 'started', runId: 'run-1', run: summary({ assistantMessageId: bubble().id, activeDocumentId: 'doc-1', selectedText: '原文', clientId: CLIENT_ID }) }) })
+
+    // Switch to another chapter, select a passage there, trigger Expand, and switch right back.
+    act(() => {
+      useAppStore.getState().setActiveDocumentId('doc-2')
+      useAppStore.getState().setSelectedText('二。', 'doc-2')
+    })
+    nextRun = body => summary({ id: 'run-2', status: 'queued', assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId, activeDocumentId: 'doc-2', selectedText: '二。' })
+    await act(async () => { await h.current.handleSendMessage(undefined, 'Elaborate on the selected text, adding more detail and depth.', false, true) })
+    act(() => { useAppStore.getState().setActiveDocumentId('doc-1') })
+    await flush()
+
+    expect(calls.some(c => c.endsWith('/steer'))).toBe(false)
+    const runPosts = posted.filter(p => p.url === '/api/books/book-1/runs')
+    expect(runPosts).toHaveLength(2)
+    expect(runPosts.at(-1)?.body).toMatchObject({ activeDocumentId: 'doc-2', selectedText: '二。' })
+    h.unmount()
+  })
+
+  it('queues a chat message carrying a new selection in another chapter instead of steering', async () => {
+    useAppStore.getState().setSelectedText('原文', 'doc-1')
+    nextRun = body => summary({ assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId, activeDocumentId: 'doc-1', selectedText: '原文', clientId: CLIENT_ID })
+    const h = renderChatHook(stubEditor('<p>原文。</p>').editor)
+    await act(async () => { await h.current.handleSendMessage(undefined, '改写选中') })
+    await flush()
+    act(() => { emitRunEvent({ type: 'run', kind: 'started', runId: 'run-1', run: summary({ assistantMessageId: bubble().id, activeDocumentId: 'doc-1', selectedText: '原文', clientId: CLIENT_ID }) }) })
+
+    act(() => {
+      useAppStore.getState().setActiveDocumentId('doc-2')
+      useAppStore.getState().setSelectedText('二。', 'doc-2')
+    })
+    nextRun = body => summary({ id: 'run-2', status: 'queued', assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId, activeDocumentId: 'doc-2', selectedText: '二。' })
+    await act(async () => { await h.current.handleSendMessage(undefined, '改写选中') })
+    await flush()
+
+    expect(calls.some(c => c.endsWith('/steer'))).toBe(false)
+    const runPosts = posted.filter(p => p.url === '/api/books/book-1/runs')
+    expect(runPosts).toHaveLength(2)
+    expect(runPosts.at(-1)?.body).toMatchObject({ activeDocumentId: 'doc-2', selectedText: '二。' })
+    h.unmount()
+  })
+
+  it('still steers when staying on the running turn\'s chapter with the same selection', async () => {
+    useAppStore.getState().setSelectedText('原文', 'doc-1')
+    nextRun = body => summary({ assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId, activeDocumentId: 'doc-1', selectedText: '原文', clientId: CLIENT_ID })
+    const h = renderChatHook(stubEditor('<p>原文。</p>').editor)
+    await act(async () => { await h.current.handleSendMessage(undefined, '改写选中') })
+    await flush()
+    act(() => { emitRunEvent({ type: 'run', kind: 'started', runId: 'run-1', run: summary({ assistantMessageId: bubble().id, activeDocumentId: 'doc-1', selectedText: '原文', clientId: CLIENT_ID }) }) })
+
+    await act(async () => { await h.current.handleSendMessage(undefined, '把第二段删掉') })
+    await flush()
+
+    expect(calls).toContain('POST /api/books/book-1/runs/run-1/steer')
+    expect(posted.filter(p => p.url === '/api/books/book-1/runs')).toHaveLength(1)
+    h.unmount()
+  })
+
+  it('queues a quick action on the same chapter and same selection instead of steering', async () => {
+    useAppStore.getState().setSelectedText('原文', 'doc-1')
+    nextRun = body => summary({ assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId, activeDocumentId: 'doc-1', selectedText: '原文', clientId: CLIENT_ID })
+    const h = renderChatHook(stubEditor('<p>原文。</p>').editor)
+    await act(async () => { await h.current.handleSendMessage(undefined, '改写选中') })
+    await flush()
+    act(() => { emitRunEvent({ type: 'run', kind: 'started', runId: 'run-1', run: summary({ assistantMessageId: bubble().id, activeDocumentId: 'doc-1', selectedText: '原文', clientId: CLIENT_ID }) }) })
+
+    nextRun = body => summary({ id: 'run-2', status: 'queued', assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId, activeDocumentId: 'doc-1', selectedText: '原文' })
+    await act(async () => { await h.current.handleSendMessage(undefined, 'Make the selected text more concise and to the point.', false, true) })
+    await flush()
+
+    expect(calls.some(c => c.endsWith('/steer'))).toBe(false)
+    const runPosts = posted.filter(p => p.url === '/api/books/book-1/runs')
+    expect(runPosts).toHaveLength(2)
+    expect(runPosts.at(-1)?.body).toMatchObject({ activeDocumentId: 'doc-1', selectedText: '原文' })
+    h.unmount()
+  })
+
+  it('still steers when switching to another chapter without selecting anything there', async () => {
+    useAppStore.getState().setSelectedText('原文', 'doc-1')
+    nextRun = body => summary({ assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId, activeDocumentId: 'doc-1', selectedText: '原文', clientId: CLIENT_ID })
+    const h = renderChatHook(stubEditor('<p>原文。</p>').editor)
+    await act(async () => { await h.current.handleSendMessage(undefined, '改写选中') })
+    await flush()
+    act(() => { emitRunEvent({ type: 'run', kind: 'started', runId: 'run-1', run: summary({ assistantMessageId: bubble().id, activeDocumentId: 'doc-1', selectedText: '原文', clientId: CLIENT_ID }) }) })
+
+    act(() => { useAppStore.getState().setActiveDocumentId('doc-2') })
+    await act(async () => { await h.current.handleSendMessage(undefined, '把第二段删掉') })
+    await flush()
+
+    expect(calls).toContain('POST /api/books/book-1/runs/run-1/steer')
+    expect(posted.filter(p => p.url === '/api/books/book-1/runs')).toHaveLength(1)
+    h.unmount()
+  })
+
+  it('queues when selecting a passage in the same chapter while a whole-chapter turn is running', async () => {
+    const h = renderChatHook(stubEditor('<p>原文。</p>').editor)
+    await act(async () => { await h.current.handleSendMessage(undefined, '写第一章') })
+    await flush()
+    act(() => { emitRunEvent({ type: 'run', kind: 'started', runId: 'run-1', run: summary({ assistantMessageId: bubble().id, activeDocumentId: 'doc-1', selectedText: '', clientId: CLIENT_ID }) }) })
+
+    act(() => { useAppStore.getState().setSelectedText('原文', 'doc-1') })
+    nextRun = body => summary({ id: 'run-2', status: 'queued', assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId, activeDocumentId: 'doc-1', selectedText: '原文' })
+    await act(async () => { await h.current.handleSendMessage(undefined, '改写选中') })
+    await flush()
+
+    expect(calls.some(c => c.endsWith('/steer'))).toBe(false)
+    expect(posted.filter(p => p.url === '/api/books/book-1/runs')).toHaveLength(2)
+    expect(posted.at(-1)?.body).toMatchObject({ activeDocumentId: 'doc-1', selectedText: '原文' })
+    h.unmount()
+  })
+
+  it('keeps a new selection made in another chapter when the earlier selection run finishes', async () => {
+    useAppStore.getState().setSelectedText('原文', 'doc-1')
+    const run = summary({ activeDocumentId: 'doc-1', selectedText: '原文', clientId: CLIENT_ID })
+    nextRun = body => ({ ...run, assistantMessageId: body.assistantMessageId, userMessageId: body.userMessageId })
+    const h = renderChatHook(stubEditor('<p>原文。</p>').editor)
+    await act(async () => { await h.current.handleSendMessage(undefined, '改写选中') })
+    await flush()
+    act(() => { emitRunEvent({ type: 'run', kind: 'started', runId: 'run-1', run: { ...run, assistantMessageId: bubble().id } }) })
+
+    act(() => {
+      useAppStore.getState().setActiveDocumentId('doc-2')
+      useAppStore.getState().setSelectedText('二。', 'doc-2')
+    })
+    act(() => {
+      emitRunEvent({
+        type: 'run', kind: 'finished', runId: 'run-1', status: 'done',
+        run: { ...run, status: 'done', assistantMessageId: bubble().id },
+        result: { content: '改好了。', record: { status: 'done', steps: 1, trace: [], touched: [{ documentId: 'doc-1', titleAtRun: '第一章', kind: 'selection', changes: 1, failed: 0 }], timeline: [] } }
+      })
+    })
+
+    expect(useAppStore.getState().selectedText).toBe('二。')
+    expect(useAppStore.getState().selectedDocumentId).toBe('doc-2')
+    h.unmount()
+  })
+
+  it('does not attach another chapter\'s stale selection when sending on a different chapter while idle', async () => {
+    useAppStore.getState().setSelectedText('原文', 'doc-1')
+    useAppStore.getState().setActiveDocumentId('doc-2')
+    const h = renderChatHook(stubEditor('<p>二。</p>').editor)
+    await act(async () => { await h.current.handleSendMessage(undefined, '继续') })
+    await flush()
+
+    expect((posted.at(-1)?.body as { selectedText?: string }).selectedText).toBeUndefined()
+    expect(posted.at(-1)?.body).toMatchObject({ activeDocumentId: 'doc-2' })
     h.unmount()
   })
 

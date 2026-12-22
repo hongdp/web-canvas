@@ -1,4 +1,4 @@
-"""Port of src/utils/contextSelection.ts — the LLM-free chapter prefetch scorer."""
+"""The LLM-free chapter prefetch scorer (Python-owned; formerly src/utils/contextSelection.ts)."""
 import re
 from typing import Dict, List, Optional
 
@@ -98,7 +98,7 @@ PINNED_CONTEXT_CHARS = 60_000
 
 
 def pinned_context_ids(documents: List[Dict], active_document_id: Optional[str], max_chars: int = PINNED_CONTEXT_CHARS) -> List[str]:
-    """Port of pinnedContextIds: the pinned chapters in book order, the active one excluded, within the budget."""
+    """The pinned chapters in book order, the active one excluded, within the budget."""
     out: List[str] = []
     used = 0
     for d in documents:

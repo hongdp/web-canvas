@@ -294,3 +294,316 @@
 .agent-plan-item.dropped { color: var(--text-muted); }
 .agent-plan-item.in_progress .agent-plan-title { font-weight: 600; }
 .agent-plan-mark { flex: none; }
+
+/* ── HTTP Plugin Controls (PluginControls.tsx) ──────────────────────────────
+   Theme-aware styles using tokens.css variables for both dark and light mode. */
+.plugin-header-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+}
+
+.plugin-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  height: 26px;
+  max-width: 9.5rem;
+  padding: 0 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 0.72rem;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--transition-fast), background-color var(--transition-fast), color var(--transition-fast), opacity var(--transition-fast);
+}
+
+.plugin-pill:hover:not(:disabled) {
+  border-color: var(--border-color-hover);
+  color: var(--text-primary);
+}
+
+.plugin-pill:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.plugin-pill.status-running,
+.plugin-control-toggle.on {
+  border-color: var(--diff-add-bg);
+  background-color: var(--diff-add-bg);
+  color: var(--diff-add-text);
+}
+
+.plugin-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plugin-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background-color: var(--text-muted);
+}
+
+.plugin-dot.status-running {
+  background-color: var(--diff-add-text);
+}
+
+.plugin-dot.status-stopped {
+  background-color: var(--text-muted);
+}
+
+.plugin-dot.status-starting,
+.plugin-dot.status-stopping {
+  background-color: var(--accent);
+  animation: pluginDotPulse 1.1s ease-in-out infinite;
+}
+
+@keyframes pluginDotPulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+.plugin-header-select {
+  height: 26px;
+  max-width: 8.5rem;
+  padding: 0 0.45rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-tertiary);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 0.72rem;
+  outline: none;
+  cursor: pointer;
+  transition: border-color var(--transition-fast);
+}
+
+.plugin-header-select:hover:not(:disabled) {
+  border-color: var(--border-color-hover);
+}
+
+.plugin-header-select:focus {
+  border-color: var(--accent-border);
+}
+
+.plugin-header-select:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.plugin-header-error {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--diff-remove-bg);
+  background-color: var(--diff-remove-bg);
+  color: var(--diff-remove-text);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.plugin-settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.75rem;
+  border-radius: 8px;
+  background-color: var(--bg-tertiary);
+  border: 1px solid var(--border-color);
+}
+
+.plugin-settings-header {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.plugin-settings-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 6px;
+  background-color: var(--diff-remove-bg);
+  color: var(--diff-remove-text);
+  font-size: 0.78rem;
+}
+
+.plugin-settings-error-main {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.plugin-error-dismiss {
+  padding: 2px;
+  color: var(--diff-remove-text);
+  flex-shrink: 0;
+}
+
+.plugin-settings-list,
+.plugin-settings-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.plugin-model-row,
+.plugin-control-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.5rem 0.65rem;
+  border-radius: 6px;
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+}
+
+.plugin-model-info,
+.plugin-control-info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+  flex: 1;
+}
+
+.plugin-model-title {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.plugin-model-label,
+.plugin-control-label {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plugin-control-desc {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.plugin-model-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  font-size: 0.72rem;
+}
+
+.plugin-model-status {
+  color: var(--text-muted);
+}
+
+.plugin-model-status.status-running {
+  color: var(--diff-add-text);
+  font-weight: 500;
+}
+
+.plugin-badge {
+  padding: 0.08rem 0.4rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+}
+
+.plugin-model-actions,
+.plugin-control-input {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+.plugin-btn,
+.plugin-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  padding: 0.28rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-tertiary);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 0.76rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--transition-fast), background-color var(--transition-fast), color var(--transition-fast), opacity var(--transition-fast);
+}
+
+.plugin-btn:hover:not(:disabled),
+.plugin-switch:hover:not(:disabled) {
+  border-color: var(--border-color-hover);
+}
+
+.plugin-btn:disabled,
+.plugin-switch:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.plugin-btn-start {
+  border-color: var(--accent-border);
+  background-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.plugin-btn-start:hover:not(:disabled) {
+  background-color: var(--accent-hover);
+}
+
+.plugin-btn-stop {
+  border-color: var(--diff-remove-bg);
+  background-color: var(--diff-remove-bg);
+  color: var(--diff-remove-text);
+}
+
+.plugin-switch.on {
+  border-color: var(--diff-add-bg);
+  background-color: var(--diff-add-bg);
+  color: var(--diff-add-text);
+}
+
+.plugin-settings-select {
+  font-size: 0.78rem;
+  padding: 0.25rem 0.5rem;
+}
+
+.plugin-offline-notice {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  padding: 0.15rem 0.1rem 0;
+}

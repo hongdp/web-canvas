@@ -1,10 +1,9 @@
-"""Port of src/agent/tools/analyzeBook.ts — reading for a task: what `read` does when
-what it was asked for does not fit in one call and a `task` says what the notes are
-for (read_and_list.md §2; formerly the analyze_book tool)."""
+"""Reading for a task: what `read` does when what it was asked for does not fit in
+one call and a `task` says what the notes are for (read_and_list.md §2; formerly the
+analyze_book tool, src/agent/tools/analyzeBook.ts in agentic_chat_loop.md)."""
 from typing import Any, Dict, List, Union
 
 from wc_text.attachments import attachment_chunks, find_attachment_range
-from wc_text.chapters import cite_chapter
 from wc_text.jsstr import js_trim
 from wc_text.paragraphs import chapter_paragraphs
 
@@ -25,7 +24,7 @@ def _refused(content: str, line: str) -> Dict[str, Any]:
 
 
 async def _collect(items: List[Dict[str, Any]], ctx: ToolContext) -> Union[Dict[str, Any], None]:
-    """What a task-read would send. Returns {"chapters", "labels", "unloaded"} or {"error": result}."""
+    """What a task-read would send. Returns {"chapters", "labels"} or {"error": result}."""
     from .book_reads import accepted_html, attachment_list, resolve_ref
     all_chapters = ctx.document.chapters()
     known = attachment_list(ctx)
@@ -34,7 +33,7 @@ async def _collect(items: List[Dict[str, Any]], ctx: ToolContext) -> Union[Dict[
         wanted = [{"chapter": {"id": c["id"], "title": c["title"], "number": i + 1}, "range": None} for i, c in enumerate(all_chapters)]
     else:
         for item in items:
-            r = resolve_ref(item["ref"], all_chapters, known)
+            r = resolve_ref(item["ref"], all_chapters, known, ctx)
             if "error" in r:
                 return {"error": _refused(r["error"], r["error"].splitlines()[0])}
             if "attachment" in r:
@@ -43,15 +42,10 @@ async def _collect(items: List[Dict[str, Any]], ctx: ToolContext) -> Union[Dict[
                 return {"error": _refused(f'section="{item["section"]}" names a part of an attachment; for a chapter, pass paragraphs.', "section on a chapter")}
             else:
                 wanted.append({"chapter": r["chapter"], "range": item.get("range")})
-    await ctx.document.ensure_loaded([w["chapter"]["id"] for w in wanted if "chapter" in w])
-    now = ctx.document.chapters()
-    out: Dict[str, Any] = {"chapters": [], "labels": [], "unloaded": []}
+    out: Dict[str, Any] = {"chapters": [], "labels": []}
     for w in wanted:
         if "chapter" in w:
             c, rng = w["chapter"], w["range"]
-            if next((n for n in now if n["id"] == c["id"]), {}).get("loaded") is False:
-                out["unloaded"].append(cite_chapter(c))
-                continue
             html = accepted_html(ctx, c["id"])
             if not rng:
                 if js_trim(html):
@@ -93,7 +87,7 @@ async def _collect(items: List[Dict[str, Any]], ctx: ToolContext) -> Union[Dict[
 
 
 async def read_for_task(task: str, items: List[Dict[str, Any]], confirmed: bool, ctx: ToolContext) -> Dict[str, Any]:
-    """Port of readForTask: batches outside the conversation, notes back; past ANALYZE_CONFIRM_TOKENS only with confirmed."""
+    """Batches outside the conversation, notes back; past ANALYZE_CONFIRM_TOKENS only with confirmed."""
     analyze = ctx.analyze
     if analyze is None:
         return result(False, "This is more than one read returns, and no model is available here to read it in batches: read it part by part, by paragraph ranges.",
@@ -115,16 +109,15 @@ async def read_for_task(task: str, items: List[Dict[str, Any]], confirmed: bool,
     notes = out["notes"] if len(out["notes"]) <= NOTES_CAP else f"{out['notes'][:NOTES_CAP]}\n[notes cut at {NOTES_CAP} characters]"
     ended = (f" Stopped by the user after {out['batches']} of {out['total']} batches." if out.get("stopped")
              else f" Batch {out['batches'] + 1} of {out['total']} failed ({out['failed']}); the notes cover the batches before it." if out.get("failed") else "")
-    skipped = f"\nNot read — their text could not be loaded: {', '.join(got['unloaded'])}." if got["unloaded"] else ""
     n = len(got["chapters"])
     return result(out["batches"] > 0 and bool(out["notes"]),
-                  f"NOTES from reading {n} part(s) of {where} in {out['batches']} batch(es) for: {task}.{ended}\n{notes or '(no notes)'}{skipped}",
+                  f"NOTES from reading {n} part(s) of {where} in {out['batches']} batch(es) for: {task}.{ended}\n{notes or '(no notes)'}",
                   f"📚 read {where} for a task — {n} part{'' if n == 1 else 's'}, {out['batches']} model call{'' if out['batches'] == 1 else 's'}"
                   + (" (stopped)" if out.get("stopped") else " (failed)" if out.get("failed") else ""), retryable=False)
 
 
 async def rest_of_read_note(items: List[Dict[str, Any]], ctx: ToolContext) -> str:
-    """Port of restOfReadNote: what reading all of an over-long request would cost."""
+    """What reading all of an over-long request would cost."""
     analyze = ctx.analyze
     if analyze is None or not hasattr(analyze, "plan"):
         return ""

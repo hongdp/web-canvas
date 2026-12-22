@@ -625,7 +625,7 @@
       "pinnedBlock": "PINS"
      }
     ],
-    "output": "I have selected the following text in the document. I want you to focus your action on this specific text.\nPINS\n\n\nCURRENT SELECTED TEXT:\n\"\"\"\nsel\n\"\"\"\n\nCURRENT ACTIVE DOCUMENT CONTENT (For context):\n\"\"\"\n<h1>第三章 风起</h1><p>阿青推开门，<strong>风</strong>从巷口灌进来。</p><p>她想：&ldquo;该走了。&rdquo;</p><blockquote><p>门外无人。</p></blockquote><ul><li>一</li><li>二 &amp; 三</li></ul><p>{{IMAGE_PLACEHOLDER_0}}</p><p>{{IMAGE_PLACEHOLDER_0}}</p><p></p>   loose text here <hr><p>a&nbsp;b<br>c</p>\n\"\"\""
+    "output": "I have selected the following text in the document. I want you to focus your action on this specific text.\nPINS\n\n\nCURRENT SELECTED TEXT:\n\"\"\"\nsel\n\"\"\"\n\nignored"
    }
   ],
   "diff_tail_parts": [

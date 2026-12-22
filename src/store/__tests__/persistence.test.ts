@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { getCookie, localStorage as ls, migrateDocumentsPayload, DOCUMENTS_ENVELOPE_VERSION, DOCUMENTS_INDEX_VERSION, clearRetiredSettings, diffDocumentsForWrite, loadDocumentsFromIndexedDB, db } from '../persistence'
+import { localStorage as ls, migrateDocumentsPayload, DOCUMENTS_ENVELOPE_VERSION, DOCUMENTS_INDEX_VERSION, clearRetiredSettings, diffDocumentsForWrite, loadDocumentsFromIndexedDB, db } from '../persistence'
+import { getCookie } from '../settingsPersistence'
 import type { CanvasDocument } from '../../types/document'
 
 // ── getCookie ─────────────────────────────────────────────────────────────────
@@ -11,8 +12,8 @@ describe('getCookie', () => {
     })
   })
 
-  it('returns null when the cookie does not exist', () => {
-    expect(getCookie('nonexistent_cookie_xyz')).toBeNull()
+  it('returns an empty string when the cookie does not exist', () => {
+    expect(getCookie('nonexistent_cookie_xyz')).toBe('')
   })
 
   it('returns the value when the cookie is set', () => {

@@ -1,11 +1,11 @@
 /**
  * The server-side run API (backend_authority.md §4.3, scripts/server_runs.py).
  *
- * With `ProviderConfig.serverRuns` on, a chat turn is posted here and the
- * loop runs in the API process; this tab renders the `run.*` events that
- * arrive on the book's event stream (store/bookEvents → store/runEvents).
+ * Every chat turn is posted here and the loop runs in the API process; this
+ * tab renders the `run.*` events that arrive on the book's event stream
+ * (store/bookEvents → store/runEvents).
  */
-import type { AgentTurnRecord } from '../types/chat'
+import type { AgentRunPause, AgentTurnRecord } from '../types/chat'
 import type { ProviderConfig } from '../types/llm'
 import { useAppStore } from '../store/useAppStore'
 import { CLIENT_ID, CLIENT_ID_HEADER } from '../store/documentSync'
@@ -26,7 +26,7 @@ export interface ServerRunSummary {
   selectedText?: string
   clientId?: string | null
   record: AgentTurnRecord
-  pause?: AgentTurnRecord['run'] extends infer R ? (R extends { pause?: infer P } ? P : never) : never
+  pause?: AgentRunPause | null
   error?: string | null
   /** The run's own review mode (its request's reviewEdits). */
   reviewEdits?: boolean
@@ -67,14 +67,23 @@ export interface ServerRunRequest {
   polish?: { documentId: string; language: 'zh' | 'en' }
   /** false: the run's writes land as text, with no diff to accept (the chat input's switch). Default true. */
   reviewEdits?: boolean
+  /** The prompt is a clicked ask_user choice: the model's text, so its links are not ones the user wrote. */
+  promptFromChoice?: boolean
 }
 
-/** One `run.*` event as the book's event stream carries it. */
+/** Every `run.*` event kind scripts/server_runs.py publishes. */
+export type ServerRunEventKind = 'started' | 'queued' | 'step_started' | 'delta' | 'reasoning' | 'preview' | 'preview_selection' | 'progress' |
+  'lock' | 'open' | 'corrective' | 'step' | 'paused' | 'finished'
+
+/**
+ * One `run.*` event as the book's event stream carries it. The stream's
+ * objects are cast to this type, so a kind a newer server adds still reaches
+ * the `default` of the switches at run time.
+ */
 export interface ServerRunEvent {
   id?: number
   type: 'run'
-  kind: 'started' | 'queued' | 'step_started' | 'delta' | 'reasoning' | 'preview' | 'preview_selection' | 'progress' | 'lock' | 'open' |
-    'corrective' | 'step' | 'paused' | 'finished' | string
+  kind: ServerRunEventKind
   runId: string
   run?: ServerRunSummary
   position?: number
@@ -90,7 +99,7 @@ export interface ServerRunEvent {
   attempt?: number
   max?: number
   record?: AgentTurnRecord
-  pause?: NonNullable<AgentTurnRecord['run']>['pause']
+  pause?: AgentRunPause
   status?: ServerRunStatus
   result?: ServerRunResult
   resumed?: boolean
@@ -102,11 +111,24 @@ function headers(): Record<string, string> {
   return { 'Content-Type': 'application/json', 'X-CSRF-Token': useAppStore.getState().csrfToken || '', [CLIENT_ID_HEADER]: CLIENT_ID }
 }
 
+/** A refusal from the run API: the HTTP status and the server's `detail`, beside the message shown to the user. */
+export class ApiError extends Error {
+  status: number
+  detail: string
+
+  constructor(message: string, status: number, detail: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.detail = detail
+  }
+}
+
 async function expectOk(res: Response, what: string): Promise<unknown> {
   if (!res.ok) {
     let detail = ''
     try { detail = ((await res.json()) as { detail?: string }).detail ?? '' } catch { /* not JSON */ }
-    throw new Error(`${what} failed (${res.status})${detail ? `: ${detail}` : ''}`)
+    throw new ApiError(`${what} failed (${res.status})${detail ? `: ${detail}` : ''}`, res.status, detail)
   }
   return res.json()
 }
@@ -143,10 +165,13 @@ export async function serverRunAction(bookId: string, runId: string, action: Ser
   await expectOk(res, `Run ${action}`)
 }
 
-/** A message sent while the run works: the run takes it as its next user message (409 when it is not running). */
-export async function steerServerRun(bookId: string, runId: string, text: string, messageId?: string, fetchFn: typeof fetch = fetch): Promise<void> {
+/**
+ * A message sent while the run works: the run takes it as its next user message (409 when it is not running).
+ * `fromChoice`: the text is a clicked ask_user choice, so its links are not ones the user wrote.
+ */
+export async function steerServerRun(bookId: string, runId: string, text: string, messageId?: string, fetchFn: typeof fetch = fetch, fromChoice = false): Promise<void> {
   const res = await fetchFn(`/api/books/${encodeURIComponent(bookId)}/runs/${encodeURIComponent(runId)}/steer`, {
-    method: 'POST', headers: headers(), body: JSON.stringify(messageId ? { text, messageId } : { text })
+    method: 'POST', headers: headers(), body: JSON.stringify({ text, ...(messageId ? { messageId } : {}), ...(fromChoice ? { fromChoice: true } : {}) })
   })
   await expectOk(res, 'Steering the run')
 }

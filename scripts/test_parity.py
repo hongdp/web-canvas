@@ -10,6 +10,13 @@ specification and the files are golden. After an intended change to one of
 those modules, rewrite their outputs with
     python3 scripts/test_parity.py --rewrite-python-owned
 and review the diff.
+
+A module the tab runs only in part is split the same way, by function
+(2026-12-03): `<module>.json` holds the functions the TypeScript still has,
+and a golden `<module>_server.json` (or `run_notes.json`, the loop's notes
+and completion warnings from stream_handlers) holds the server-only rest.
+Every fixture's "module" is its file name, which is what FUNCTIONS is keyed
+by and what --rewrite-python-owned opens.
 """
 import json
 import os
@@ -29,7 +36,10 @@ PYTHON_OWNED = ("freshness", "policy", "chapters", "invocations", "reminders", "
                 "llm_context", "pending_changes", "image_preservation", "polish", "chapter_index", "dynamic_context",
                 "context_selection", "context_window", "provider_profile", "tool_call_stream", "edit_hints", "plan",
                 "conversation_summary", "turn_transcripts", "text_replace", "web_text", "retry_policy", "system_prompt",
-                "document_tools", "attachments")
+                "document_tools", "attachments",
+                # 2026-12-03: the server-only functions of the modules the tab still runs in part (a golden
+                # file's "module" is its file name; the rest of each module stays TypeScript-written).
+                "context_ledger_server", "reasoning_effort_server", "paragraphs_server", "run_notes", "text_server")
 
 
 def normalize_diff_ids(html: str) -> str:
@@ -53,6 +63,9 @@ def _plan_ledger(current, desired, docs, active, o=None):
     options = {}
     if o.get("render"):
         options["render"] = lambda doc_id, kind: f"[{kind}:{doc_id}]"
+    elif o.get("bodies"):
+        bodies = o["bodies"]
+        options["render"] = lambda doc_id, kind: f"[{kind}:{doc_id}:{bodies[doc_id]}]"
     if o.get("maxStaleChars") is not None:
         options["maxStaleChars"] = o["maxStaleChars"]
     if o.get("keepIds"):
@@ -116,23 +129,23 @@ def _apply_locally(html, blocks):
 
 
 FUNCTIONS = {
-    ("text", "strip_incomplete_end_tag"): text.strip_incomplete_end_tag,
+    ("text_server", "strip_incomplete_end_tag"): text.strip_incomplete_end_tag,
     ("text", "chapter_attribute"): text.chapter_attribute,
     ("text", "new_chapter_attribute"): text.new_chapter_attribute,
-    ("text", "extract_tagged_block"): text.extract_tagged_block,
-    ("text", "has_elision_markers"): text.has_elision_markers,
-    ("text", "validate_canvas_replacement"): text.validate_canvas_replacement,
-    ("text", "parse_edit_blocks"): text.parse_edit_blocks,
-    ("text", "strip_stray_document_markup"): text.strip_stray_document_markup,
-    ("text", "parse_assistant_response"): text.parse_assistant_response,
-    ("text", "apply_edit_blocks"): text.apply_edit_blocks,
-    ("text", "apply_edit_blocks_locally"): _apply_locally,
-    ("text", "strip_blank_paragraphs"): text.strip_blank_paragraphs,
-    ("text", "parse_doc_status"): text.parse_doc_status,
+    ("text_server", "extract_tagged_block"): text.extract_tagged_block,
+    ("text_server", "has_elision_markers"): text.has_elision_markers,
+    ("text_server", "validate_canvas_replacement"): text.validate_canvas_replacement,
+    ("text_server", "parse_edit_blocks"): text.parse_edit_blocks,
+    ("text_server", "strip_stray_document_markup"): text.strip_stray_document_markup,
+    ("text_server", "parse_assistant_response"): text.parse_assistant_response,
+    ("text_server", "apply_edit_blocks"): text.apply_edit_blocks,
+    ("text_server", "apply_edit_blocks_locally"): _apply_locally,
+    ("text_server", "strip_blank_paragraphs"): text.strip_blank_paragraphs,
+    ("text_server", "parse_doc_status"): text.parse_doc_status,
     ("text", "strip_doc_status"): text.strip_doc_status,
-    ("text", "detect_failed_document_update"): text.detect_failed_document_update,
-    ("text", "claims_own_write"): text.claims_own_write,
-    ("text", "trim_incomplete_html_tail"): text.trim_incomplete_html_tail,
+    ("text_server", "detect_failed_document_update"): text.detect_failed_document_update,
+    ("text_server", "claims_own_write"): text.claims_own_write,
+    ("text_server", "trim_incomplete_html_tail"): text.trim_incomplete_html_tail,
     ("text", "is_blank_content"): text.is_blank_content,
     ("llm_context", "html_to_plain_text"): llm_context.html_to_plain_text,
     ("llm_context", "strip_chat_display_artifacts"): llm_context.strip_chat_display_artifacts,
@@ -147,27 +160,29 @@ FUNCTIONS = {
     ("polish", "parse_polished"): polish.parse_polished,
     ("polish", "validate_polished"): polish.validate_polished,
     ("polish", "assemble_polished"): polish.assemble_polished,
-    ("paragraphs", "rewrite_loss"): paragraphs.rewrite_loss,
-    ("paragraphs", "rewrite_loss_note"): paragraphs.rewrite_loss_note,
+    ("paragraphs_server", "rewrite_loss"): paragraphs.rewrite_loss,
+    ("paragraphs_server", "rewrite_loss_note"): paragraphs.rewrite_loss_note,
     ("paragraphs", "block_text"): paragraphs.block_text,
-    ("paragraphs", "top_level_blocks"): paragraphs.top_level_blocks,
+    ("paragraphs", "table_text"): paragraphs.table_text,
+    ("paragraphs", "pipe_table_html"): paragraphs.pipe_table_html,
+    ("paragraphs_server", "top_level_blocks"): paragraphs.top_level_blocks,
     ("paragraphs", "chapter_paragraphs"): paragraphs.chapter_paragraphs,
     ("paragraphs", "chapter_chars"): paragraphs.chapter_chars,
-    ("paragraphs", "numbered_line"): paragraphs.numbered_line,
-    ("paragraphs", "searchable_text"): paragraphs.searchable_text,
-    ("paragraphs", "block_images"): paragraphs.block_images,
-    ("paragraphs", "paragraph_spans"): paragraphs.paragraph_spans,
-    ("paragraphs", "numbered_paragraph_spans"): paragraphs.numbered_paragraph_spans,
-    ("paragraphs", "is_plain_chapter_html"): paragraphs.is_plain_chapter_html,
-    ("paragraphs", "is_text_rewritable_html"): paragraphs.is_text_rewritable_html,
-    ("paragraphs", "strip_image_marker_paragraphs"): paragraphs.strip_image_marker_paragraphs,
-    ("paragraphs", "as_blocks"): paragraphs.as_blocks,
-    ("paragraphs", "apply_paragraph_edits"): paragraphs.apply_paragraph_edits,
+    ("paragraphs_server", "numbered_line"): paragraphs.numbered_line,
+    ("paragraphs_server", "searchable_text"): paragraphs.searchable_text,
+    ("paragraphs_server", "block_images"): paragraphs.block_images,
+    ("paragraphs_server", "paragraph_spans"): paragraphs.paragraph_spans,
+    ("paragraphs_server", "numbered_paragraph_spans"): paragraphs.numbered_paragraph_spans,
+    ("paragraphs_server", "is_plain_chapter_html"): paragraphs.is_plain_chapter_html,
+    ("paragraphs_server", "is_text_rewritable_html"): paragraphs.is_text_rewritable_html,
+    ("paragraphs_server", "strip_image_marker_paragraphs"): paragraphs.strip_image_marker_paragraphs,
+    ("paragraphs_server", "as_blocks"): paragraphs.as_blocks,
+    ("paragraphs_server", "apply_paragraph_edits"): paragraphs.apply_paragraph_edits,
     ("paragraphs", "paragraph_blocks"): paragraphs.paragraph_blocks,
-    ("paragraphs", "anchor_matches"): paragraphs.anchor_matches,
-    ("paragraphs", "as_items"): paragraphs.as_items,
-    ("paragraphs", "paragraph_spans_card"): paragraphs.paragraph_spans,
-    ("paragraphs", "numbered_paragraph_spans_card"): paragraphs.numbered_paragraph_spans,
+    ("paragraphs_server", "anchor_matches"): paragraphs.anchor_matches,
+    ("paragraphs_server", "as_items"): paragraphs.as_items,
+    ("paragraphs_server", "paragraph_spans_card"): paragraphs.paragraph_spans,
+    ("paragraphs_server", "numbered_paragraph_spans_card"): paragraphs.numbered_paragraph_spans,
     ("diff", "diff_html"): lambda a, b: normalize_diff_ids(diff.diff_html(a, b)),
     ("diff", "strip_diff_markup"): diff.strip_diff_markup,
     ("diff_resolution", "resolve_diff_markup_in_html"): diff_resolution.resolve_diff_markup_in_html,
@@ -188,9 +203,9 @@ FUNCTIONS = {
     ("dynamic_context", "diff_tail_parts"): dynamic_context.diff_tail_parts,
     ("dynamic_context", "pinned_updates"): dynamic_context.pinned_updates,
     ("context_ledger", "hash_content"): context_ledger.hash_content,
-    ("context_ledger", "plan_ledger_turn"): _plan_ledger,
-    ("context_ledger", "ledger_chapter_ids"): context_ledger.ledger_chapter_ids,
-    ("context_ledger", "order_admissions_by_stability"): context_ledger.order_admissions_by_stability,
+    ("context_ledger_server", "plan_ledger_turn"): _plan_ledger,
+    ("context_ledger_server", "ledger_chapter_ids"): context_ledger.ledger_chapter_ids,
+    ("context_ledger_server", "order_admissions_by_stability"): context_ledger.order_admissions_by_stability,
     ("context_selection", "extract_keywords"): context_selection.extract_keywords,
     ("context_selection", "select_reference_chapters"): context_selection.select_reference_chapters,
     ("context_selection", "pinned_context_ids"): context_selection.pinned_context_ids,
@@ -218,11 +233,10 @@ FUNCTIONS = {
     ("conversation_summary", "build_summary_instruction"): conversation_summary.build_summary_instruction,
     ("conversation_summary", "plan_conversation_summary_weighted"): conversation_summary.plan_conversation_summary,
     ("reasoning_effort", "supported_reasoning_efforts"): reasoning_effort.supported_reasoning_efforts,
-    ("reasoning_effort", "resolve_reasoning_effort"): reasoning_effort.resolve_reasoning_effort,
-    ("reasoning_effort", "reasoning_budget_tokens"): reasoning_effort.reasoning_budget_tokens,
-    ("reasoning_effort", "anthropic_thinking"): reasoning_effort.anthropic_thinking,
-    ("reasoning_effort", "gemini_thinking"): reasoning_effort.gemini_thinking,
-    ("reasoning_effort", "moonshot_thinking"): reasoning_effort.moonshot_thinking,
+    ("reasoning_effort_server", "resolve_reasoning_effort"): reasoning_effort.resolve_reasoning_effort,
+    ("reasoning_effort_server", "anthropic_thinking"): reasoning_effort.anthropic_thinking,
+    ("reasoning_effort_server", "gemini_thinking"): reasoning_effort.gemini_thinking,
+    ("reasoning_effort_server", "moonshot_thinking"): reasoning_effort.moonshot_thinking,
     ("turn_transcripts", "plan_history_units"): turn_transcripts.plan_history_units,
     ("turn_transcripts", "transcript_weight"): turn_transcripts.transcript_weight,
     ("turn_transcripts", "summarizable_history"): turn_transcripts.summarizable_history,
@@ -301,11 +315,13 @@ FUNCTIONS = {
     ("tool_call_stream", "partial_string_argument"): tool_call_stream.partial_string_argument,
     ("tool_call_stream", "apply_tool_call_delta"): _apply_deltas,
     ("stream_handlers", "constants"): lambda: {
-        "NO_ACTION_RETRY_INSTRUCTION": stream_handlers.NO_ACTION_RETRY_INSTRUCTION, "MAX_NO_ACTION_RETRIES": stream_handlers.MAX_NO_ACTION_RETRIES,
         "ASSISTANT_PLACEHOLDER": stream_handlers.ASSISTANT_PLACEHOLDER, "INTERRUPTED_NOTICE": stream_handlers.INTERRUPTED_NOTICE,
-        "RECONNECT_FAILED_NOTICE": stream_handlers.RECONNECT_FAILED_NOTICE, "STEP_LIMIT_NOTE": stream_handlers.STEP_LIMIT_NOTE},
+        "RECONNECT_FAILED_NOTICE": stream_handlers.RECONNECT_FAILED_NOTICE},
+    ("run_notes", "constants"): lambda: {
+        "NO_ACTION_RETRY_INSTRUCTION": stream_handlers.NO_ACTION_RETRY_INSTRUCTION, "MAX_NO_ACTION_RETRIES": stream_handlers.MAX_NO_ACTION_RETRIES,
+        "STEP_LIMIT_NOTE": stream_handlers.STEP_LIMIT_NOTE},
     ("stream_handlers", "split_streaming_response"): stream_handlers.split_streaming_response,
-    ("stream_handlers", "build_completion_warnings"): stream_handlers.build_completion_warnings,
+    ("run_notes", "build_completion_warnings"): stream_handlers.build_completion_warnings,
     ("policy", "default_max_steps"): policy.default_max_steps,
     ("policy", "resolve_run_settings"): policy.resolve_run_settings,
     ("policy", "detect_step_failure"): policy.detect_step_failure,
@@ -351,6 +367,19 @@ def test_every_fixture_function_has_a_port():
             if (fixture["module"], fn) not in FUNCTIONS:
                 missing.append(f"{fixture['module']}.{fn}")
     assert missing == []
+
+
+def test_every_fixture_is_named_after_its_module():
+    """rewrite_python_owned opens `<module>.json`; a golden file named otherwise would never be rewritten."""
+    misnamed = []
+    for name in os.listdir(FIXTURES):
+        if not name.endswith(".json"):
+            continue
+        with open(os.path.join(FIXTURES, name), encoding="utf-8") as fh:
+            if json.load(fh)["module"] != name[:-len(".json")]:
+                misnamed.append(name)
+    assert misnamed == []
+    assert all(os.path.exists(os.path.join(FIXTURES, f"{module}.json")) for module in PYTHON_OWNED)
 
 
 def _js_numbers(value):

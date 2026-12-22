@@ -1,4 +1,4 @@
-"""Port of src/agent/policy.ts — when a run continues, and when it ends."""
+"""When a run continues, and when it ends (Python-owned; formerly src/agent/policy.ts)."""
 import math
 from typing import Any, Dict, List, Optional
 

@@ -36,7 +36,8 @@ def get_db() -> sqlite3.Connection:
     return conn
 
 def init_db():
-    """Create database tables if they don't exist."""
+    """Create database tables if they don't exist, fold the old per-book settings into user_settings
+    (migrate_user_settings), and add the columns later versions introduced."""
     conn = get_db()
     try:
         conn.executescript("""

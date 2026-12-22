@@ -14,7 +14,7 @@ import { Editor } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
 import { CustomImage, DiffAddition, DiffDeletion } from '../../components/editorExtensions'
 import { diffHtml } from '../../utils/diff'
-import { collectDiffRanges } from '../../utils/diffResolution'
+import { applyDiffRanges, collectDiffRanges } from '../../utils/diffResolution'
 import { useDiffHandlers } from '../useDiffHandlers'
 import { useAppStore } from '../../store/useAppStore'
 import { commitEditorHtml } from '../../store/editorChange'
@@ -67,10 +67,7 @@ const noop = () => {}
 function resolveHunk(e: Editor, diffId: string) {
   const { state, view } = e
   const tr = state.tr
-  collectDiffRanges(state.doc, 'reject', diffId).forEach(range => {
-    if (range.op === 'delete') tr.delete(range.from, range.to)
-    else tr.removeMark(range.from, range.to, state.schema.marks[range.mark])
-  })
+  applyDiffRanges(tr, state.schema, collectDiffRanges(state.doc, 'reject', diffId))
   view.dispatch(tr)
   commitEditorHtml('doc-1', e.getHTML())
 }

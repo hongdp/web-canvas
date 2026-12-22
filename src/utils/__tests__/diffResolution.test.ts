@@ -3,7 +3,7 @@ import { Editor } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
 import { CustomImage, DiffAddition, DiffDeletion } from '../../components/editorExtensions'
 import { diffHtml } from '../diff'
-import { collectDiffRanges, resolveDiffMarkupInHtml, type DiffAction } from '../diffResolution'
+import { applyDiffRanges, collectDiffRanges, resolveDiffMarkupInHtml, type DiffAction } from '../diffResolution'
 
 /**
  * Drives a real TipTap editor: the ranges are positions into a ProseMirror
@@ -26,13 +26,7 @@ const makeEditor = (content: string) => {
 const resolve = (e: Editor, action: DiffAction, diffId?: string) => {
   const { state, view } = e
   const tr = state.tr
-  collectDiffRanges(state.doc, action, diffId).forEach(range => {
-    if (range.op === 'delete') {
-      tr.delete(range.from, range.to)
-    } else {
-      tr.removeMark(range.from, range.to, state.schema.marks[range.mark])
-    }
-  })
+  applyDiffRanges(tr, state.schema, collectDiffRanges(state.doc, action, diffId))
   view.dispatch(tr)
   return e.getHTML()
 }

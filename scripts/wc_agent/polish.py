@@ -1,5 +1,5 @@
-"""Port of src/agent/polish.ts and analyzeBook.ts — the model-call halves of
-polish_chapter and analyze_book, over async transports."""
+"""The model-call halves of polish_chapter and analyze_book, over async
+transports (formerly src/agent/polish.ts and analyzeBook.ts)."""
 import asyncio
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
@@ -81,7 +81,7 @@ ANALYZE_SYSTEM = ("You are analyzing a book chapter-by-chapter in batches to com
                   "Output ONLY the updated complete notes as plain text. Do NOT produce a final answer.")
 
 
-#: Above this many input tokens, analyze_book asks first (planAnalysis; a live run, 2026-10-10).
+#: Above this many input tokens, analyze_book asks first (plan_analysis; a live run, 2026-10-10).
 ANALYZE_CONFIRM_TOKENS = 200_000
 _NOTES_ALLOWANCE_TOKENS = 4_000
 
@@ -90,10 +90,10 @@ def _rough_text(html: str) -> str:
     return re.sub(r"<[^>]*>", "", html)
 
 
-def plan_analysis(task: str, chapters: List[Dict[str, str]], provider: str) -> Dict[str, int]:
-    """Port of planAnalysis: calls, estimated input tokens and batch size, before any call."""
+def plan_analysis(task: str, chapters: List[Dict[str, str]], provider: str, prompt_tokens: Optional[int] = None) -> Dict[str, int]:
+    """Calls, estimated input tokens and batch size, before any call."""
     sample = "".join(_rough_text(c["content"])[:20_000] for c in chapters[:5])
-    batch_chars = analyze_batch_chars(provider, cjk_ratio_of(sample))
+    batch_chars = analyze_batch_chars(provider, cjk_ratio_of(sample), prompt_tokens)
     batches = pack_chapters_into_batches(chapters, batch_chars)
     fixed = estimate_tokens(ANALYZE_SYSTEM) + estimate_tokens(task) + 60
     tokens = 0

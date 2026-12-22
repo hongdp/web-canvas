@@ -34,8 +34,7 @@ export type AgentTimelineItem =
  * a typed answer never does — and only while the chapter still has the text
  * the question was asked about (`contentHash`, the stored HTML's hash).
  */
-export interface ChapterDeletionConfirm {
-  action: 'delete_chapter'
+export interface ChapterDeletionTarget {
   documentId: string
   title: string
   /** Its position in the book when asked (#n). */
@@ -44,6 +43,20 @@ export interface ChapterDeletionConfirm {
   chars: number
   contentHash: string
 }
+
+/**
+ * The first chapter's fields at the top (a question asked before several
+ * could be asked together has only those); `chapters` lists every chapter
+ * when one reply deletes more than one — one Delete deletes them all.
+ */
+export interface ChapterDeletionConfirm extends ChapterDeletionTarget {
+  action: 'delete_chapter'
+  chapters?: ChapterDeletionTarget[]
+}
+
+/** The chapters a deletion question asks about. */
+export const deletionTargets = (confirm: ChapterDeletionConfirm): ChapterDeletionTarget[] =>
+  confirm.chapters?.length ? confirm.chapters : [confirm]
 
 /**
  * Why a server-side run is suspended (backend_authority.md "Runaway runs"):
@@ -61,7 +74,7 @@ export interface AgentRunPause {
   confirm?: ChapterDeletionConfirm
 }
 
-/** One item of the model's checklist for a turn (utils/plan). */
+/** One item of the model's checklist for a turn (the server's wc_text/plan.py). */
 export interface AgentPlanItem {
   id: string
   title: string
@@ -99,8 +112,8 @@ export interface AgentTurnRecord {
   live?: string
   /**
    * While running: the chapters whose HTML the model has seen, by content
-   * hash — a page reload restores them for the rejoined step (agent/types,
-   * restoreSeen). Dropped when the turn ends.
+   * hash — a resumed run restores them (the server's wc_agent/types.py,
+   * restore_seen). Dropped when the turn ends.
    */
   seen?: Array<{ id: string; hash: string }>
   /** The server-side run this turn is, with its queue or pause state. */

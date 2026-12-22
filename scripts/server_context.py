@@ -1,12 +1,16 @@
-"""Request assembly for a server-side run (backend_authority.md §4.3): the
-port of useChatLLM.assembleChatRequest over wc_text, with the conversation's
-context state — the append-only ledger and what the model has seen — kept
-per book on the server instead of in one browser tab.
+"""Request assembly for a server-side run (backend_authority.md §4.3), over
+wc_text (formerly useChatLLM's assembleChatRequest in the tab), with the
+conversation's context state — the append-only ledger and what the model has
+seen — kept per book on the server.
 """
+import asyncio
+import hashlib
 import json
 import logging
 import math
 import re
+import threading
+from collections import OrderedDict
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from server_db import get_db
@@ -185,6 +189,22 @@ IMAGE_NUMBERS_SCOPE = "image-numbers-v2"
 _IMG_TAG_RE = re.compile(r"<img[^>]+>")
 _IMG_ATTR_RE = re.compile(r"""([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?""")
 
+# Problem: a run keys every image of the book at its start and again after
+#   every step (registry_keys, from the run's save_image_numbers), and a
+#   picture stored inline is a tag of hundreds of KB: the regex passes and
+#   the SHA-1 over each cost about 7 ms per 300 KB tag, on the event loop.
+# Root Cause: image_key is recomputed from the whole tag at every call
+#   although the tags of a book rarely change between two calls.
+# Fix: large tags are remembered under a blake2b digest of the tag as
+#   written (about 20 times cheaper than keying it). The memo holds digests
+#   and the 16-character keys only, never a tag, and is bounded (least
+#   recently used entries go first). A tag spelled differently is another
+#   digest and is keyed afresh, to the same key as before.
+_IMAGE_KEY_MEMO_MIN_CHARS = 1024
+_IMAGE_KEY_MEMO_MAX_ENTRIES = 4096
+_image_key_memo: "OrderedDict[bytes, str]" = OrderedDict()
+_image_key_memo_lock = threading.Lock()
+
 
 def image_key(tag: str) -> str:
     """What identifies an image across runs: its tag's attributes, however the tag is spelled.
@@ -198,7 +218,24 @@ def image_key(tag: str) -> str:
       thumbnail and the full picture are two tokens, each restoring to itself; a tag only re-spelled
       (quotes, spacing, attribute order — view_images reads tags out of a split paragraph) keeps its number.
     """
-    import hashlib
+    if not isinstance(tag, str) or len(tag) < _IMAGE_KEY_MEMO_MIN_CHARS:
+        return _image_key_of(tag)
+    digest = hashlib.blake2b(tag.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+    with _image_key_memo_lock:
+        cached = _image_key_memo.get(digest)
+        if cached is not None:
+            _image_key_memo.move_to_end(digest)
+            return cached
+    key = _image_key_of(tag)
+    with _image_key_memo_lock:
+        _image_key_memo[digest] = key
+        _image_key_memo.move_to_end(digest)
+        while len(_image_key_memo) > _IMAGE_KEY_MEMO_MAX_ENTRIES:
+            _image_key_memo.popitem(last=False)
+    return key
+
+
+def _image_key_of(tag: str) -> str:
     body = re.sub(r"^<img\b|/?>$", "", (tag or "").strip(), flags=re.I)
     attrs = sorted((m.group(1).lower(), next((g for g in m.groups()[1:] if g is not None), ""))
                    for m in _IMG_ATTR_RE.finditer(body))
@@ -241,7 +278,7 @@ def registry_keys(registry: List[Dict[str, str]], previous: List[str]) -> List[s
 
 
 def text_seen_in_context(documents: List[Dict[str, Any]], in_context_ids: List[str]) -> Dict[str, str]:
-    """Port of useChatLLM's textSeenInContext: the chapters whose whole current text the request carries (§0.11)."""
+    """The chapters whose whole current text the request carries (§0.11)."""
     out: Dict[str, str] = {}
     for doc_id in in_context_ids:
         doc = next((d for d in documents if d["id"] == doc_id), None)
@@ -296,12 +333,14 @@ async def assemble_request(*, provider: str, config: Dict[str, Any], prompt_text
                            stored_summary: Optional[Dict[str, str]] = None,
                            summarize: Optional[Callable[[str, str], Awaitable[str]]] = None,
                            transcripts: Optional[Dict[str, Dict[str, Any]]] = None, turn: str = "",
-                           summarize_live: Optional[Callable[[List[Dict[str, Any]]], Awaitable[str]]] = None) -> Dict[str, Any]:
+                           summarize_live: Optional[Callable[[List[Dict[str, Any]]], Awaitable[str]]] = None,
+                           on_progress: Optional[Callable[[Optional[str]], None]] = None,
+                           is_stopped: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
     """The messages of a run's first step, and the context state after it.
 
     `documents` carry their content (the accepted reading is derived here).
     `state` is mutated: the ledger, the seen record and the continuity lists
-    advance as the client's refs did. History past the budget is summarized
+    advance from turn to turn. History past the budget is summarized
     (agentic_chat_loop.md §0.9); a new note comes back as `chatSummary` for
     the caller to store.
 
@@ -352,23 +391,32 @@ async def assemble_request(*, provider: str, config: Dict[str, Any], prompt_text
     replay = (transcripts or {}) if continuity else {}
     units = plan_history_units(entries, replay)
     active_content = next((d["content"] for d in documents if d["id"] == active_document_id), "")
+    # Problem: chapters with inline pasted images hold megabytes of base64 <img> tags,
+    #   which build_volatile_tail replaces with ~24-char {{IMAGE_PLACEHOLDER_n}} tokens.
+    #   Estimating tokens on raw HTML counted megabytes of base64 as >400K prompt tokens,
+    #   collapsing history_budget_chars to MIN_HISTORY_CHARS (4,000) and triggering a
+    #   conversation summary on every turn.
+    # Fix: strip diff markup and replace <img> tags with a placeholder before measuring
+    #   fixedTokens and cjkRatio (without mutating image_registry).
+    active_for_budget = _IMG_TAG_RE.sub("{{IMAGE_PLACEHOLDER_0}}", strip_diff_markup(active_content))
     profile = get_cache_profile(provider)
     window_tokens = resolve_context_window_tokens(provider, config.get("model") or "", context_window_tokens)
     max_output = config.get("maxOutputTokens") or 16_384
     budget = history_budget_chars({
         # Sized in this app's estimated tokens: a provider that counts more per character (Sonnet 5.5:
-        # 1.14 on Chinese prose) gets a window shrunk by the ratio its last run measured (tokenCalibration.ts).
+        # 1.14 on Chinese prose) gets a window shrunk by the ratio its last run measured (AgentRun.token_ratio).
         "contextTokens": math.floor(target_prompt_tokens(profile, window_tokens) / _token_ratio(state)),
         "maxOutputTokens": max_output,
-        "fixedTokens": estimate_tokens(system_prompt["content"]) + estimate_tokens(active_content)
+        "fixedTokens": estimate_tokens(system_prompt["content"]) + estimate_tokens(active_for_budget)
         + sum(math.ceil(e["chars"] * 0.9) for e in state["ledger"]["entries"]),
-        "cjkRatio": cjk_ratio_of("".join(m["content"] for m in entries) or active_content),
+        "cjkRatio": cjk_ratio_of("".join(m["content"] for m in entries) or active_for_budget),
     })
     summarizable = summarizable_history(entries, units, replay)
     plan = plan_conversation_summary(summarizable, budget, stored_summary)
     chat_summary: Optional[Dict[str, str]] = None
     if plan["needs"]:
         made: Optional[str] = None
+        showed_progress = False
         try:
             live = None
             if continuity and summarize_live is not None:
@@ -382,14 +430,25 @@ async def assemble_request(*, provider: str, config: Dict[str, Any], prompt_text
                         {"role": "user", "content": build_summary_instruction(entries[plan["cutIndex"]]["content"], bool(prior))}]
                 if _estimate_messages(live) > int(window_tokens * 0.95) - min(max_output, SUMMARY_MAX_OUTPUT_TOKENS):
                     live = None
+            if live is not None or summarize is not None:
+                if on_progress is not None:
+                    on_progress("📝 Summarizing earlier conversation…")
+                    showed_progress = True
             if live is not None:
                 made = parse_summary_reply(await summarize_live(live))
             elif summarize is not None:
                 req = build_summary_request(plan["needs"]["previousSummary"], plan["needs"]["messages"])
                 made = parse_summary_reply(await summarize(req["system"], req["user"]))
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001 — a failed summary falls back to the plain cut
+            if is_stopped is not None and is_stopped():
+                raise
             logger.warning("Conversation summary failed; the oldest history is cut instead: %s", exc)
             made = None
+        finally:
+            if showed_progress and on_progress is not None:
+                on_progress(None)
         if made and plan["upToId"]:
             chat_summary = {"upToId": plan["upToId"], "text": made}
             plan = {**plan, "summary": made, "needs": None}
@@ -472,7 +531,7 @@ async def assemble_request(*, provider: str, config: Dict[str, Any], prompt_text
         full = {
             "index": build_chapter_index(documents, active_document_id, {"agentTools": True, "markers": markers}),
             "attachments": index,
-            "active": None if selected_text or active_doc is None else {
+            "active": None if active_doc is None else {
                 "id": active_doc["id"], "number": book_order.index(active_doc["id"]) + 1, "title": active_doc.get("title") or "",
                 "hash": f"{hash_of[active_doc['id']]}{'|older' if active_copy_older else ''}"},
         }

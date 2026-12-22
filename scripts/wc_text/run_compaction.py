@@ -1,8 +1,8 @@
-"""Port of src/agent/runCompaction.ts — keeping a run's prompt inside the model's window."""
-import math
+"""Keeping a run's prompt inside the model's window (Python-owned; formerly src/agent/runCompaction.ts)."""
 from typing import Any, Dict, List, Optional
 
 from .context_window import estimate_tokens
+from .jsstr import js_round
 
 ELIDE_ABOVE = 0.85
 ELIDE_TO = 0.45
@@ -50,7 +50,7 @@ def plan_elisions(messages: List[Dict[str, Any]], elidable: List[Dict[str, Any]]
     tokens = calibrated["tokens"]
     if tokens <= limit_tokens * ELIDE_ABOVE:
         return untouched
-    # Elide only when it can bring the prompt back under the limit (planElisions in runCompaction.ts).
+    # Elide only when it can bring the prompt back under the limit.
     elidable_tokens = 0.0
     for entry in elidable:
         index = entry["index"]
@@ -76,11 +76,11 @@ def plan_elisions(messages: List[Dict[str, Any]], elidable: List[Dict[str, Any]]
     if not elided:
         return untouched
     # The whole prompt: partial-prefix cache hits are not to be counted on (resentTokens).
-    resent = math.floor(prompt_tokens(out) * calibrated["ratio"] + 0.5)
+    resent = js_round(prompt_tokens(out) * calibrated["ratio"])
     return {"messages": out, "elided": elided, "remaining": remaining, "resentTokens": resent}
 
 
 def elision_trace(elided: List[str], resent_tokens: float = 0) -> str:
     return (f"🧹 elided {len(elided)} earlier result{'' if len(elided) == 1 else 's'} to stay within the context window"
-            + (f" (the next step re-reads ≈{str(math.floor(resent_tokens / 1000 + 0.5)) + 'k' if resent_tokens >= 1000 else resent_tokens} tokens uncached)"
+            + (f" (the next step re-reads ≈{str(js_round(resent_tokens / 1000)) + 'k' if resent_tokens >= 1000 else resent_tokens} tokens uncached)"
                if resent_tokens > 0 else ""))

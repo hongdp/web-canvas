@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # restart.sh — restart the web-canvas systemd user services (docs/deployment.md)
 set -e
-services="${*:-web-canvas-api web-canvas-vite}"
+services="${*:-web-canvas-api}"
 echo "[restart] Restarting: $services"
 # shellcheck disable=SC2086
 systemctl --user restart $services

@@ -3,7 +3,7 @@ import re
 from typing import Optional
 
 from .dom import Element, parse_fragment
-from .jsstr import js_replace, js_trim
+from .jsstr import js_trim
 
 _LEADING_H1 = re.compile(r"^\s*<h1[^>]*>([\s\S]{0,2000}?)</h1>", re.I)
 

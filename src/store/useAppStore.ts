@@ -2,27 +2,15 @@
  * Combined app store. The state lives in slice creators under ./slices/*;
  * this module combines them into the single Zustand store, wires the
  * beforeunload flush and the debounced auto-save subscription, and
- * re-exports the store's historical public API so import sites outside
- * src/store/ stay unchanged.
+ * re-exports the store's public API for import sites outside src/store/.
  */
 import { create } from 'zustand'
 
-// Re-export shared types for backward compatibility
-export type { LLMProvider, ImageGenProvider, ImageGenConfig, GeminiSafetySetting, ProviderConfig, SystemPromptTemplate } from '../types/llm'
-export { PROVIDER_MODELS } from '../types/llm'
-export type { ChatMessage } from '../types/chat'
-export type { DocumentVersion, CanvasDocument } from '../types/document'
-
-// Re-export constants and the server bootstrap so existing import sites
-// (e.g. main.tsx, SettingsModal) keep working unchanged.
-export { DEFAULT_SYSTEM_PROMPTS } from './defaults'
+export type { LLMProvider } from '../types/llm'
+export type { CanvasDocument } from '../types/document'
 export { initializeStoreFromServer } from './serverSync'
 export { isEditLocked } from './slices/chatSlice'
 export type { DocumentWriteOptions } from './slices/documentsSlice'
-
-import type { LLMProvider, ProviderConfig, SystemPromptTemplate } from '../types/llm'
-import type { ChatMessage } from '../types/chat'
-import type { DocumentVersion, CanvasDocument } from '../types/document'
 
 import { flushPendingDocumentSave } from './persistence'
 import type { AppState } from './types'
@@ -54,65 +42,42 @@ export const useAppStore = create<AppState>()((...a) => ({
   ...createAttachmentsSlice(...a),
 }))
 
-interface SyncableState {
-  documents: CanvasDocument[]
-  versions: DocumentVersion[]
-  bookTitle: string
-  activeDocumentId: string
-  activeProvider: LLMProvider
-  providerConfigs: Record<LLMProvider, ProviderConfig>
-  customSystemPrompts: SystemPromptTemplate[]
-  activeSystemPromptId: string
-  theme: 'dark' | 'light'
-  messages: ChatMessage[]
-  debugMode: boolean
+/**
+ * The state whose change (by identity) is a reason to save the book.
+ * `versions` is among them although the book's PUT does not carry it
+ * (snapshots are posted one by one).
+ */
+const SYNCABLE_KEYS = [
+  'documents',
+  'versions',
+  'bookTitle',
+  'activeDocumentId',
+  'activeProvider',
+  'providerConfigs',
+  'customSystemPrompts',
+  'activeSystemPromptId',
+  'theme',
+  'messages',
+  'debugMode',
+] as const satisfies readonly (keyof AppState)[]
+
+type SyncableKey = typeof SYNCABLE_KEYS[number]
+type SyncableState = Pick<AppState, SyncableKey>
+
+const pickSyncable = (state: AppState): SyncableState => {
+  const picked: Partial<Record<SyncableKey, unknown>> = {}
+  for (const key of SYNCABLE_KEYS) picked[key] = state[key]
+  return picked as SyncableState
 }
 
-let lastSyncableState: SyncableState = {
-  documents: useAppStore.getState().documents,
-  versions: useAppStore.getState().versions,
-  bookTitle: useAppStore.getState().bookTitle,
-  activeDocumentId: useAppStore.getState().activeDocumentId,
-  activeProvider: useAppStore.getState().activeProvider,
-  providerConfigs: useAppStore.getState().providerConfigs,
-  customSystemPrompts: useAppStore.getState().customSystemPrompts,
-  activeSystemPromptId: useAppStore.getState().activeSystemPromptId,
-  theme: useAppStore.getState().theme,
-  messages: useAppStore.getState().messages,
-  debugMode: useAppStore.getState().debugMode,
-}
+let lastSyncableState: SyncableState = pickSyncable(useAppStore.getState())
 
-const hasSyncableChanges = (state: AppState): boolean => {
-  return (
-    state.documents !== lastSyncableState.documents ||
-    state.versions !== lastSyncableState.versions ||
-    state.bookTitle !== lastSyncableState.bookTitle ||
-    state.activeDocumentId !== lastSyncableState.activeDocumentId ||
-    state.activeProvider !== lastSyncableState.activeProvider ||
-    state.providerConfigs !== lastSyncableState.providerConfigs ||
-    state.customSystemPrompts !== lastSyncableState.customSystemPrompts ||
-    state.activeSystemPromptId !== lastSyncableState.activeSystemPromptId ||
-    state.theme !== lastSyncableState.theme ||
-    state.messages !== lastSyncableState.messages ||
-    state.debugMode !== lastSyncableState.debugMode
-  )
-}
+const hasSyncableChanges = (state: AppState): boolean =>
+  SYNCABLE_KEYS.some(key => state[key] !== lastSyncableState[key])
 
 useAppStore.subscribe((state) => {
   if (!getIsInitialized()) {
-    lastSyncableState = {
-      documents: state.documents,
-      versions: state.versions,
-      bookTitle: state.bookTitle,
-      activeDocumentId: state.activeDocumentId,
-      activeProvider: state.activeProvider,
-      providerConfigs: state.providerConfigs,
-      customSystemPrompts: state.customSystemPrompts,
-      activeSystemPromptId: state.activeSystemPromptId,
-      theme: state.theme,
-      messages: state.messages,
-      debugMode: state.debugMode,
-    }
+    lastSyncableState = pickSyncable(state)
     return
   }
   if (!state.user) {
@@ -126,19 +91,7 @@ useAppStore.subscribe((state) => {
     return // No syncable data changed (e.g. only serverSaveStatus, activeEditor, or selectedText changed)
   }
 
-  lastSyncableState = {
-    documents: state.documents,
-    versions: state.versions,
-    bookTitle: state.bookTitle,
-    activeDocumentId: state.activeDocumentId,
-    activeProvider: state.activeProvider,
-    providerConfigs: state.providerConfigs,
-    customSystemPrompts: state.customSystemPrompts,
-    activeSystemPromptId: state.activeSystemPromptId,
-    theme: state.theme,
-    messages: state.messages,
-    debugMode: state.debugMode,
-  }
+  lastSyncableState = pickSyncable(state)
 
   if (useAppStore.getState().serverSaveStatus !== 'saving') {
     useAppStore.setState({ serverSaveStatus: 'saving' })

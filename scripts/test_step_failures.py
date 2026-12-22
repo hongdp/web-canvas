@@ -164,3 +164,40 @@ def test_a_wait_longer_than_a_retry_may_sleep_is_not_retried():
     calls, events = _drive(job, [gen.ProviderError("Gemini API error (429): quota", status=429, retry_after=10830)] * 5, provider="gemini")
     assert len(calls) == 1 and job.status == "error" and job.error_kind == "transient"
     assert not [e for e in events if e["type"] == "retry"]
+
+
+def test_a_deployment_waking_from_zero_is_waited_for_beyond_the_quick_retries():
+    """Fireworks answers 503 DEPLOYMENT_SCALING_UP at once while a scaled-to-zero deployment starts."""
+    waking = gen.ProviderError("Fireworks API error (503): scaling up", status=503, scaling_up=True)
+    job = _new_job()
+    slept = []
+
+    async def no_sleep(seconds):
+        slept.append(seconds)
+    with patch.object(gen.asyncio, "sleep", no_sleep):
+        calls, events = _drive(job, [waking] * 6 + ["ok"], provider="fireworks")
+    assert job.status == "done" and job.buffer == "ok" and len(calls) == 7
+    assert slept == [gen.SCALE_UP_POLL_SECONDS] * 6 and job.retries == 0
+    assert all(e.get("waking") for e in events if e["type"] == "retry")
+
+
+def test_a_deployment_that_never_wakes_fails_after_the_wait():
+    waking = gen.ProviderError("Fireworks API error (503): scaling up", status=503, scaling_up=True)
+    job = _new_job()
+    clock = [0.0]
+
+    async def advance(seconds):
+        clock[0] += seconds
+    with patch.object(gen.asyncio, "sleep", advance), patch.object(gen.time, "monotonic", lambda: clock[0]):
+        calls, _ = _drive(job, [waking] * 200)
+    # 60 polls of 15 s fill the 900 s; then the ordinary four retries, then the error.
+    assert len(calls) == 60 + 1 + 4 and job.status == "error"
+
+
+def test_only_fireworks_scaling_up_body_marks_a_503_as_waking():
+    class _Resp:
+        status_code = 503
+        headers = {}
+    body = '{"error": {"message": "Deployment is currently scaled to zero and is scaling up.", "code": "DEPLOYMENT_SCALING_UP", "type": "error"}}'
+    assert wc_providers.common._http_error("Fireworks", _Resp(), body).scaling_up
+    assert not wc_providers.common._http_error("Fireworks", _Resp(), '{"error": {"message": "busy"}}').scaling_up

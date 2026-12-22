@@ -1,5 +1,6 @@
-import React, { useState } from 'react'
+import React, { memo, useEffect, useState } from 'react'
 import { X, Key, Shield, HelpCircle, Save, Plus, Trash2, Edit, AlertCircle, ShieldAlert } from 'lucide-react'
+import { useShallow } from 'zustand/react/shallow'
 import { useAppStore, type LLMProvider } from '../store/useAppStore'
 import { PROVIDERS, PROVIDER_IDS, modelsFor } from '../utils/providers'
 import { useTranslation } from '../i18n'
@@ -8,13 +9,36 @@ import { DEFAULT_POLISH_PROMPT } from '../store/defaults'
 import { useModelFetcher } from '../hooks/useModelFetcher'
 import { supportsReasoningEffort, supportedReasoningEfforts, DEFAULT_REASONING_EFFORT } from '../utils/reasoningEffort'
 import { autoProtocolFor } from '../utils/protocolChoice'
+import { optionalInt } from '../utils/numberInput'
+import { PluginSettingsPanel } from './PluginControls'
+import { handleExplicitModelSwitch, handleExplicitProviderSwitch, refreshPlugins } from '../hooks/usePlugins'
+
+// The model fetch reports a loading flag this modal does not show. Module
+// level so its identity never changes: useModelFetcher's effect depends on it
+// and would refetch on every render otherwise.
+const ignoreLoading = () => {}
+
+const GEMINI_SAFETY_CATEGORIES = [
+  { id: 'HARM_CATEGORY_HARASSMENT', label: 'Harassment' },
+  { id: 'HARM_CATEGORY_HATE_SPEECH', label: 'Hate Speech' },
+  { id: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', label: 'Sexually Explicit' },
+  { id: 'HARM_CATEGORY_DANGEROUS_CONTENT', label: 'Dangerous Content' },
+]
+
+const GEMINI_SAFETY_THRESHOLDS = [
+  { value: 'HARM_BLOCK_THRESHOLD_UNSPECIFIED', label: 'Default / Unspecified' },
+  { value: 'BLOCK_NONE', label: 'Block None (Show All)' },
+  { value: 'BLOCK_ONLY_HIGH', label: 'Block High Risk' },
+  { value: 'BLOCK_MEDIUM_AND_ABOVE', label: 'Block Medium & Above' },
+  { value: 'BLOCK_LOW_AND_ABOVE', label: 'Block Low & Above' },
+]
 
 interface SettingsModalProps {
   isOpen: boolean
   onClose: () => void
 }
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose }) => {
+const SettingsModalImpl: React.FC<SettingsModalProps> = ({ isOpen, onClose }) => {
   const { 
     activeProvider,
     setProvider,
@@ -33,15 +57,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
     setDebugMode,
     reviewEditsDefault,
     setReviewEditsDefault
-  } = useAppStore()
+  } = useAppStore(useShallow(s => ({
+    activeProvider: s.activeProvider,
+    setProvider: s.setProvider,
+    providerConfigs: s.providerConfigs,
+    updateProviderConfig: s.updateProviderConfig,
+    polishPrompt: s.polishPrompt,
+    setPolishPrompt: s.setPolishPrompt,
+    availableModels: s.availableModels,
+    customSystemPrompts: s.customSystemPrompts,
+    addSystemPrompt: s.addSystemPrompt,
+    updateSystemPrompt: s.updateSystemPrompt,
+    deleteSystemPrompt: s.deleteSystemPrompt,
+    activeSystemPromptId: s.activeSystemPromptId,
+    setActiveSystemPromptId: s.setActiveSystemPromptId,
+    debugMode: s.debugMode,
+    setDebugMode: s.setDebugMode,
+    reviewEditsDefault: s.reviewEditsDefault,
+    setReviewEditsDefault: s.setReviewEditsDefault,
+  })))
 
   const { t } = useTranslation()
 
   const [activeTab, setActiveTab] = React.useState<LLMProvider>('gemini')
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
-  const [, setIsLoadingModels] = useState(false)
 
-  useModelFetcher(isOpen, setErrorMsg, setIsLoadingModels)
+  useModelFetcher(isOpen, setErrorMsg, ignoreLoading)
+
+  useEffect(() => {
+    if (isOpen && useAppStore.getState().user) {
+      void refreshPlugins()
+    }
+  }, [isOpen])
 
   // Set the default tab to the active provider when the modal opens (and keep
   // it following external active-provider changes while open). Implemented as
@@ -64,7 +111,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
   }
 
   const spec = PROVIDERS[activeTab]
-
+  const hasReasoningEffort = supportsReasoningEffort(activeTab, currentConfig.model)
 
   return (
     <div className="modal-overlay" onClick={onClose}>
@@ -157,7 +204,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                 ) : (
                   <button
                     type="button"
-                    onClick={() => setProvider(activeTab as LLMProvider)}
+                    onClick={() => {
+                      const prev = activeProvider
+                      const next = activeTab
+                      setProvider(next)
+                      void handleExplicitProviderSwitch(prev, next)
+                    }}
                     className="btn-primary"
                     style={{ fontSize: '0.75rem', padding: '0.35rem 0.6rem', borderRadius: '6px' }}
                   >
@@ -166,13 +218,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                 )}
               </div>
 
+              <PluginSettingsPanel provider={activeTab} />
+
               {/* Model Selector Dropdown */}
               <div className="form-group">
                 <label htmlFor="model-select">{t.settings.modelName}</label>
                 <select
                   id="model-select"
                   value={currentConfig.model}
-                  onChange={(e) => handleConfigChange('model', e.target.value)}
+                  onChange={(e) => {
+                    const nextModel = e.target.value
+                    handleConfigChange('model', nextModel)
+                    if (activeTab === activeProvider) {
+                      void handleExplicitModelSwitch(activeTab, currentConfig.baseUrl, nextModel)
+                    }
+                  }}
                   className="select-styled"
                   style={{ width: '100%' }}
                 >
@@ -233,7 +293,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
               </div>
 
               {/* Reasoning effort — only for models that actually take one. */}
-              {supportsReasoningEffort(activeTab, currentConfig.model) && (
+              {hasReasoningEffort && (
                 <div className="form-group">
                   <label htmlFor="reasoning-effort-select">{t.settings.reasoningEffort}</label>
                   <select
@@ -248,7 +308,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                       </option>
                     ))}
                   </select>
-                  <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: '0.35rem 0 0' }}>
+                  <p className="form-hint">
                     {t.settings.reasoningEffortHint}
                   </p>
                 </div>
@@ -273,7 +333,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                   <option value="tools">{t.settings.protocolTools}</option>
                   <option value="markup">{t.settings.protocolMarkup}</option>
                 </select>
-                <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: '0.35rem 0 0' }}>
+                <p className="form-hint">
                   {t.settings.documentProtocolHint}
                 </p>
               </div>
@@ -289,7 +349,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                   />
                   {t.settings.agentTools}
                 </label>
-                <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: '0.35rem 0 0' }}>
+                <p className="form-hint">
                   {t.settings.agentToolsHint}
                 </p>
               </div>
@@ -303,7 +363,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                   value={currentConfig.polishModel ?? ''}
                   onChange={(e) => updateProviderConfig(activeTab, { polishModel: e.target.value || undefined })}
                 />
-                <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: '0.35rem 0 0' }}>
+                <p className="form-hint">
                   {t.settings.polishModelHint(defaultPolishModel(activeTab, currentConfig.model))}
                 </p>
                 <details style={{ marginTop: '0.5rem' }}>
@@ -347,15 +407,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                       className="form-input"
                       placeholder={String(defaultMaxSteps(activeTab))}
                       value={currentConfig.agentMaxSteps ?? ''}
-                      onChange={(e) => {
-                        const raw = e.target.value
-                        const n = Number(raw)
-                        updateProviderConfig(activeTab, {
-                          agentMaxSteps: raw === '' || !Number.isFinite(n) || n < 0 ? undefined : Math.floor(n)
-                        })
-                      }}
+                      onChange={(e) => updateProviderConfig(activeTab, { agentMaxSteps: optionalInt(e.target.value, true) })}
                     />
-                    <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: '0.35rem 0 0' }}>
+                    <p className="form-hint">
                       {t.settings.agentMaxStepsHint(defaultMaxSteps(activeTab))}
                     </p>
                   </div>
@@ -368,7 +422,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                       />
                       {t.settings.continueAfterWrites}
                     </label>
-                    <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: '0.35rem 0 0' }}>
+                    <p className="form-hint">
                       {t.settings.continueAfterWritesHint}
                     </p>
                   </div>
@@ -381,14 +435,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                       />
                       {t.settings.webAccess}
                     </label>
-                    <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: '0.35rem 0 0' }}>
+                    <p className="form-hint">
                       {t.settings.webAccessHint}
                     </p>
                   </div>
                 </>
               )}
 
-              {supportsReasoningEffort(activeTab, currentConfig.model) && (
+              {hasReasoningEffort && (
                 <div className="form-group">
                   <label htmlFor="long-reasoning-input">{t.settings.longReasoningReminder}</label>
                   <input
@@ -398,13 +452,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                     step={500}
                     className="form-input"
                     value={currentConfig.longReasoningReminderTokens ?? ''}
-                    onChange={(e) => {
-                      const raw = e.target.value
-                      const n = Number(raw)
-                      updateProviderConfig(activeTab, { longReasoningReminderTokens: raw === '' || !Number.isFinite(n) || n <= 0 ? undefined : Math.floor(n) })
-                    }}
+                    onChange={(e) => updateProviderConfig(activeTab, { longReasoningReminderTokens: optionalInt(e.target.value, false) })}
                   />
-                  <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: '0.35rem 0 0' }}>
+                  <p className="form-hint">
                     {t.settings.longReasoningReminderHint}
                   </p>
                 </div>
@@ -420,13 +470,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                   step={1000}
                   className="form-input"
                   value={currentConfig.runTokenBudget ?? ''}
-                  onChange={(e) => {
-                    const raw = e.target.value
-                    const n = Number(raw)
-                    updateProviderConfig(activeTab, { runTokenBudget: raw === '' || !Number.isFinite(n) || n <= 0 ? undefined : Math.floor(n) })
-                  }}
+                  onChange={(e) => updateProviderConfig(activeTab, { runTokenBudget: optionalInt(e.target.value, false) })}
                 />
-                <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: '0.35rem 0 0' }}>
+                <p className="form-hint">
                   {t.settings.runTokenBudgetHint}
                 </p>
               </div>
@@ -448,7 +494,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                     {t.settings.reviewEditsDefault}
                   </label>
                 </div>
-                <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: '0.35rem 0 0' }}>
+                <p className="form-hint">
                   {t.settings.reviewEditsDefaultHint}
                 </p>
               </div>
@@ -520,24 +566,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                   
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '0.75rem' }}>
                     {(() => {
-                      const safetyCategories = [
-                        { id: 'HARM_CATEGORY_HARASSMENT', label: 'Harassment' },
-                        { id: 'HARM_CATEGORY_HATE_SPEECH', label: 'Hate Speech' },
-                        { id: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', label: 'Sexually Explicit' },
-                        { id: 'HARM_CATEGORY_DANGEROUS_CONTENT', label: 'Dangerous Content' },
-                      ]
-                      
-                      const thresholds = [
-                        { value: 'HARM_BLOCK_THRESHOLD_UNSPECIFIED', label: 'Default / Unspecified' },
-                        { value: 'BLOCK_NONE', label: 'Block None (Show All)' },
-                        { value: 'BLOCK_ONLY_HIGH', label: 'Block High Risk' },
-                        { value: 'BLOCK_MEDIUM_AND_ABOVE', label: 'Block Medium & Above' },
-                        { value: 'BLOCK_LOW_AND_ABOVE', label: 'Block Low & Above' },
-                      ]
-                      
                       const currentSettings = geminiConfig.geminiSafetySettings || []
                       
-                      return safetyCategories.map(cat => {
+                      return GEMINI_SAFETY_CATEGORIES.map(cat => {
                         const currentSetting = currentSettings.find(s => s.category === cat.id)
                         const currentValue = currentSetting?.threshold || 'BLOCK_NONE'
                         
@@ -561,7 +592,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
                               className="select-styled"
                               style={{ width: '100%', fontSize: '0.8rem', padding: '0.35rem 0.5rem' }}
                             >
-                              {thresholds.map(t => (
+                              {GEMINI_SAFETY_THRESHOLDS.map(t => (
                                 <option key={t.value} value={t.value}>
                                   {t.label}
                                 </option>
@@ -676,3 +707,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose })
     </div>
   )
 }
+
+// memo() around a named declaration, not an inline function: the react-hooks
+// lint rules do not look inside a component written as memo(function …).
+export const SettingsModal = memo(SettingsModalImpl)

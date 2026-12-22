@@ -135,6 +135,20 @@ once some reader has been sent the terminal event (§4).
 
 ## 5. Client
 
+**Now.** A chat turn and the Polish button are server runs
+([backend_authority.md](backend_authority.md) §4.3): the tab renders the
+run's `run.*` events and stops it through the run API. `streamLLM` is used
+only by the image prompt enhancer, always as a remote job: POST the job,
+attach to the SSE stream (`services/remoteGeneration.ts`, one re-attach from
+the rendered offset when the stream drops) and map events onto the
+callbacks. The tab keeps no local record of a job. On load, an assistant
+bubble a pre-run turn left unfinished is looked up in `/api/generate/active`
+(`findJobsForBubbles`) and retired as "Interrupted" when the server has no
+job for it; a failed lookup touches nothing. Stopping drops the reader (the
+fetch's `AbortSignal`); no client calls `POST /api/generate/{jobId}/abort`
+(the route and its per-user isolation test stay; an open question in the
+Decision Log, 2026-12-01). The rest of this section is the original design.
+
 `streamLLM(messages, config, callbacks)` keeps its signature — every caller
 (`useChatLLM`, `useRoleplayLLM`, chapter summaries, whole-book batches) is
 unchanged. Internally it picks a transport:
@@ -172,8 +186,9 @@ the model, whose first token can be minutes away. If it does fire, the bubble
 says the reconnect failed and the record is kept for the next load; it is never
 reported as a user stop.
 
-Abort: the stop button calls the abort endpoint as well as dropping the
-reader, so stopping on one device stops the actual generation.
+Abort (as designed; no longer so, see **Now** above): the stop button called
+the abort endpoint as well as dropping the reader, so stopping on one device
+stopped the actual generation.
 
 ## 6. Security notes
 
@@ -190,9 +205,11 @@ user's session must 404, not leak.
   offset (no duplicates, no gaps), abort, retention/eviction, per-user
   isolation (another user's job id 404s), and provider request building for
   all five providers with a stubbed HTTP layer.
-- **vitest**: the remote transport maps SSE events onto the callback
-  contract; a reconnect resumes from the stored offset; a failed remote start
-  falls back to the direct path; abort calls the endpoint.
+- **vitest** (`src/services/__tests__/remoteGeneration.test.ts`): the remote
+  transport maps SSE events onto the callback contract, re-attaches once when
+  the stream drops, never falls back to the browser, and finds the job behind
+  a bubble. (The direct-path fallback and the tab-side abort call of the
+  original design no longer exist.)
 - **End-to-end**: a stub provider served locally, driven through the real
   backend, verifying that killing and re-attaching a reader loses nothing.
 

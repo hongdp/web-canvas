@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from server_generation import GenerationJob
 
 #: The providers on plain Chat Completions (openai at any other host too, see uses_responses_api).
-CHAT_COMPLETIONS_PROVIDERS = ("openai", "ollama", "runpod", "moonshot")
+CHAT_COMPLETIONS_PROVIDERS = ("openai", "ollama", "runpod", "moonshot", "fireworks")
 
 
 async def dispatch(job: "GenerationJob", provider: str, config: Dict[str, Any], messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:

@@ -7,11 +7,10 @@
  */
 
 import { streamLLM } from './llm'
-import type { ProviderConfig } from '../types/llm'
+import type { ImageGenProvider, ProviderConfig } from '../types/llm'
 
-export type ImageGenProvider = 'openai' | 'gemini' | 'stabilityai' | 'grok'
-
-export interface ImageGenConfig {
+/** One image request: the provider and its key, and how the picture should come out. */
+export interface ImageGenRequest {
   provider: ImageGenProvider
   apiKey: string
   model?: string
@@ -22,8 +21,6 @@ export interface ImageGenConfig {
   aspectRatio?: string
   steps?: number
   style?: string
-  styleSystemPrompt?: string
-  llmEnhancementEnabled?: boolean
 }
 
 export interface ImageGenResult {
@@ -46,7 +43,7 @@ Guidelines:
  */
 export async function generateImage(
   prompt: string,
-  config: ImageGenConfig
+  config: ImageGenRequest
 ): Promise<ImageGenResult> {
   if (!config.apiKey) {
     throw new Error(`API key is required for image generation with ${config.provider}.`)
@@ -115,7 +112,7 @@ export function enhancePromptWithLLM(
 /**
  * OpenAI DALL·E image generation
  */
-async function generateWithOpenAI(prompt: string, config: ImageGenConfig): Promise<ImageGenResult> {
+async function generateWithOpenAI(prompt: string, config: ImageGenRequest): Promise<ImageGenResult> {
   const model = config.model || 'dall-e-3'
   const baseUrl = config.baseUrl || 'https://api.openai.com/v1'
 
@@ -169,7 +166,7 @@ async function generateWithOpenAI(prompt: string, config: ImageGenConfig): Promi
  * Grok (xAI) image generation — OpenAI-compatible endpoint.
  * Model: grok-2-image (Aurora architecture)
  */
-async function generateWithGrok(prompt: string, config: ImageGenConfig): Promise<ImageGenResult> {
+async function generateWithGrok(prompt: string, config: ImageGenRequest): Promise<ImageGenResult> {
   const model = config.model || 'grok-2-image'
   const baseUrl = config.baseUrl || 'https://api.x.ai/v1'
 
@@ -235,7 +232,7 @@ async function generateWithGrok(prompt: string, config: ImageGenConfig): Promise
 /**
  * Google Gemini Imagen generation
  */
-async function generateWithGemini(prompt: string, config: ImageGenConfig): Promise<ImageGenResult> {
+async function generateWithGemini(prompt: string, config: ImageGenRequest): Promise<ImageGenResult> {
   const model = config.model || 'imagen-3.0-generate-001'
   const baseUrl = config.baseUrl || 'https://generativelanguage.googleapis.com/v1beta'
 
@@ -277,7 +274,7 @@ async function generateWithGemini(prompt: string, config: ImageGenConfig): Promi
  */
 async function generateWithStabilityAI(
   prompt: string,
-  config: ImageGenConfig
+  config: ImageGenRequest
 ): Promise<ImageGenResult> {
   const model = config.model || 'stable-diffusion-xl-1024-v1-0'
   const baseUrl = config.baseUrl || 'https://api.stability.ai/v1'

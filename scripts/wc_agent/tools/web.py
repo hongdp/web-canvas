@@ -1,5 +1,5 @@
 """web_search and web_read: the agent's view of the internet, through the
-host's web port (docs/features/attachments_and_web.md §2). Port of
+host's web port (docs/features/attachments_and_web.md §2). Formerly
 src/agent/tools/web.ts."""
 from typing import Any, Dict, List, Optional, Union
 from urllib.parse import urlparse
@@ -9,6 +9,9 @@ from wc_text.web_text import WEB_READ_CAP, render_search_results, render_web_ima
 
 from ..registry import Tool
 from ..types import ToolContext, result
+from .book_reads import _parse_range
+from .view_images import VIEW_PER_CALL, VIEW_PER_RUN
+from .web_save import snapshot_page, web_save_tool
 
 
 def _search_parse(raw: Optional[Dict[str, Any]]) -> Union[Dict[str, Any], str]:
@@ -35,7 +38,6 @@ _LINK_MODES = ("site", "all", "none")
 
 
 def _read_parse(raw: Optional[Dict[str, Any]]) -> Union[Dict[str, Any], str]:
-    from .book_reads import _parse_range
     urls = [js_trim(u) for u in raw.get("urls") if isinstance(u, str) and js_trim(u)] if raw and isinstance(raw.get("urls"), list) else []
     single = js_trim(raw.get("url") or "") if raw and isinstance(raw.get("url"), str) else ""
     urls = list(dict.fromkeys(urls or ([single] if single else [])))
@@ -114,8 +116,6 @@ async def _keep_user_page(ctx: ToolContext, url: str, page: Dict[str, Any], show
     saving it and never looking at its pictures. The user's own link is the source of the turn, so
     the server keeps it.
     """
-    from .view_images import VIEW_PER_CALL, VIEW_PER_RUN
-    from .web_save import snapshot_page
     linked = {_url_key(u) for u in ctx.run.user_urls}
     if _url_key(url) not in linked and _url_key(page["url"]) not in linked:
         return "", [], ""
@@ -146,7 +146,25 @@ async def _keep_user_page(ctx: ToolContext, url: str, page: Dict[str, Any], show
         note += (f"\n{rest} more picture(s) not shown here: view_images chapter=\"{a['ref']}\" images=[…] shows up to {VIEW_PER_CALL} at a time "
                  f"({VIEW_PER_RUN} per turn); with a task (what to note about each), it looks at all of them outside the conversation "
                  "and brings back a line per picture.")
-    return note, [img["dataUrl"] for img in first], trace
+    return note, await stills_for_model(ctx, [img["dataUrl"] for img in first]), trace
+
+
+async def stills_for_model(ctx: ToolContext, urls: List[str]) -> List[str]:
+    """The pictures as a model is shown them: a GIF or WebP (kept animated in the chapter) as view_images'
+    still JPEG — vision APIs take a still, and some refuse an animation. Another format, or one
+    that cannot be converted, goes as it is."""
+    gifs = [i for i, u in enumerate(urls) if u.startswith(("data:image/gif", "data:image/webp"))]
+    if not gifs or getattr(ctx, "vision", None) is None:
+        return urls
+    out = list(urls)
+    try:
+        viewed = await ctx.vision.view([urls[i] for i in gifs])
+    except Exception:  # noqa: BLE001 — the pictures still go, as they are
+        return out
+    for i, v in zip(gifs, viewed):
+        if isinstance(v, dict) and v.get("dataUrl"):
+            out[i] = v["dataUrl"]
+    return out
 
 
 def _images_parse(raw: Optional[Dict[str, Any]]) -> Union[Dict[str, Any], str]:
@@ -172,7 +190,6 @@ async def _images_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str
         fetched = await ctx.web.images(args["url"], args["numbers"])
     except Exception as e:  # noqa: BLE001
         return result(False, f"web_images failed: {e}", f"⚠️ web_images: {str(e).splitlines()[0][:120]}", retryable=False)
-    from .view_images import VIEW_PER_CALL, VIEW_PER_RUN
     # view=true also shows them to a vision model, within view_images' limits (each image costs ~1k tokens a step).
     can_view = args["view"] and getattr(ctx, "vision", None) is not None
     room = min(VIEW_PER_CALL, VIEW_PER_RUN - ctx.run.images_viewed) if can_view else 0
@@ -199,6 +216,7 @@ async def _images_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str
         content += (f"\n({not_shown} not shown: at most {VIEW_PER_CALL} per call and {VIEW_PER_RUN} per turn"
                     + (" — this turn's limit is reached" if room <= 0 else "") + ".)")
     ctx.run.images_viewed += len(shown)
+    shown = await stills_for_model(ctx, shown)
     out = result(got > 0, content, f"🖼️ fetched {got}/{len(results)} images from {host}" + (f", viewed {len(shown)}" if shown else ""), retryable=False)
     if shown:
         out["images"] = shown
@@ -247,7 +265,5 @@ web_images_tool = Tool(
     }, "required": ["url", "images"]},
     kind="read", is_available=lambda ctx: ctx.web is not None, parse=_images_parse, execute=_images_execute,
 )
-
-from .web_save import web_save_tool  # noqa: E402 — it imports this module's neighbours, not this module
 
 WEB_TOOLS = [web_search_tool, web_read_tool, web_images_tool, web_save_tool]

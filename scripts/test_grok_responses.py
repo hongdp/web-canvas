@@ -1,4 +1,4 @@
-"""grok over the xAI Responses API (server_generation._stream_responses).
+"""grok over the xAI Responses API (wc_providers.responses._stream_responses).
 
 Each step's reasoning comes back as an encrypted output item; the next step
 sends it back unchanged, so the model keeps its plan from step to step.

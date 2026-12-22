@@ -1,6 +1,8 @@
 /**
  * Server bootstrap and sync helpers: local IndexedDB bootstrap, background
- * session/book sync (initializeStoreFromServer).
+ * session/book sync (initializeStoreFromServer), and a book's settings in
+ * both directions — into a save's body (bookSettingsBody) and out of a
+ * loaded book (settingsFromServerBook).
  *
  * NOTE on the import cycle: this module imports useAppStore from
  * './useAppStore' while useAppStore.ts (indirectly, via the slices)
@@ -9,7 +11,7 @@
  * finished evaluating (ESM live bindings resolve by then).
  */
 import type { CanvasDocument, DocumentVersion } from '../types/document'
-import type { AppState, ServerDocumentMeta, ServerVersionMeta } from './types'
+import type { AppState, ServerBookSettings, ServerVersionMeta } from './types'
 import { localStorage, db, safeIndexedDBSet, saveDocumentsToIndexedDB, loadDocumentsFromIndexedDB, clearRetiredSettings } from './persistence'
 import { MOCK_DOCUMENTS } from './defaults'
 import { loadSavedConfigs, mergeProviderConfigs, saveConfigsToCookie, saveSystemPromptsToCookie } from './settingsPersistence'
@@ -17,7 +19,73 @@ import { getIsInitialized, setIsInitialized } from './syncRuntime'
 import { normalizeBrParagraphs } from '../utils/convert'
 import { useAppStore } from './useAppStore'
 import { mergeVersions, versionsMissingOnServer, backfillVersions } from './versionMerge'
-import { mergeServerChapters, recordServerCopy, saveOtherBookEdits } from './documentSync'
+import { abandonChapterReplace, mergeServerChapters, newChapterBody, recordServerCopy, saveOtherBookEdits, stubFromServerMeta } from './documentSync'
+
+/**
+ * The settings a book save carries, on a create and an update alike: the
+ * provider, its configs, the presets, the theme, the chat — spread into the
+ * request body after `activeDocumentId`.
+ */
+export const bookSettingsBody = (
+  state: Pick<AppState, 'activeProvider' | 'providerConfigs' | 'customSystemPrompts' | 'activeSystemPromptId' | 'theme' | 'messages' | 'debugMode'>
+) => ({
+  activeProvider: state.activeProvider,
+  providerConfigs: state.providerConfigs,
+  customSystemPrompts: state.customSystemPrompts,
+  activeSystemPromptId: state.activeSystemPromptId,
+  theme: state.theme,
+  messages: state.messages,
+  debugMode: state.debugMode
+})
+
+/**
+ * A loaded server book's settings as store updates. Each one that is present
+ * is also written to this browser's own storage (localStorage, the settings
+ * backups) here; the caller applies the updates to the store. `localConfigs`
+ * are the provider configs to merge the server's into: a key this browser
+ * holds is kept (mergeProviderConfigs).
+ */
+export const settingsFromServerBook = (
+  server: ServerBookSettings,
+  localConfigs: AppState['providerConfigs']
+): Partial<AppState> => {
+  const updates: Partial<AppState> = {}
+  if (server.bookTitle) {
+    updates.bookTitle = server.bookTitle
+    localStorage.setItem('web_canvas_book_title', server.bookTitle)
+  }
+  if (server.activeDocumentId) {
+    updates.activeDocumentId = server.activeDocumentId
+    localStorage.setItem('web_canvas_active_document_id', server.activeDocumentId)
+  }
+  if (server.activeProvider) {
+    updates.activeProvider = server.activeProvider
+    localStorage.setItem('web_canvas_active_provider', server.activeProvider)
+  }
+  if (server.providerConfigs) {
+    const currentConfigs = localConfigs || loadSavedConfigs()
+    const mergedConfigs = mergeProviderConfigs(currentConfigs, server.providerConfigs)
+    updates.providerConfigs = mergedConfigs
+    saveConfigsToCookie(mergedConfigs)
+  }
+  if (server.customSystemPrompts) {
+    updates.customSystemPrompts = server.customSystemPrompts
+    saveSystemPromptsToCookie(server.customSystemPrompts, server.activeSystemPromptId || 'prompt-none')
+  }
+  if (server.activeSystemPromptId) {
+    updates.activeSystemPromptId = server.activeSystemPromptId
+  }
+  if (server.theme) {
+    updates.theme = server.theme
+    localStorage.setItem('web_canvas_theme', server.theme)
+  }
+  if (server.messages) updates.messages = server.messages
+  if (server.debugMode !== undefined) {
+    updates.debugMode = server.debugMode
+    localStorage.setItem('web_canvas_debug_mode', String(server.debugMode))
+  }
+  return updates
+}
 
 export const initializeStoreFromServer = async (forceRemoteSync = false) => {
   if (getIsInitialized() && !forceRemoteSync) return
@@ -139,22 +207,12 @@ export const initializeStoreFromServer = async (forceRemoteSync = false) => {
 
           // Build documents from metadata (without content — lazy-loaded)
           if (serverData.documents) {
+            // The list is the server's again (see documentSync.startChapterReplace).
+            abandonChapterReplace()
             // Unsynced chapters survive only into their own book.
             const local = cacheIsThisBook ? useAppStore.getState().documents : []
-            const docs: CanvasDocument[] = mergeServerChapters(
-              serverData.documents.map((d: ServerDocumentMeta) => ({
-                id: d.id,
-                title: d.title,
-                content: '', // Will be lazy-loaded for active doc
-                contentLoaded: false,
-                createdAt: d.createdAt,
-                updatedAt: d.updatedAt,
-                summary: d.summary ?? undefined,
-                summaryContentHash: d.summaryContentHash ?? undefined,
-                ...(typeof d.revision === 'number' ? { revision: d.revision } : {}),
-                ...(d.pinned ? { pinned: true } : {}),
-              })),
-              local)
+            // Stubs: the open chapter's text is loaded below, the rest on demand.
+            const docs: CanvasDocument[] = mergeServerChapters(serverData.documents.map(stubFromServerMeta), local)
             updates.documents = docs
             saveDocumentsToIndexedDB(docs, true)
           }
@@ -163,6 +221,8 @@ export const initializeStoreFromServer = async (forceRemoteSync = false) => {
           // caller ever POSTed a snapshot the server list was always empty —
           // so every sync erased the local history, which is why an emptied
           // chapter had nothing to roll back to.
+          // (switchBook replaces the list with the server's instead: the two
+          // loaders differ here.)
           {
             const serverVersions: ServerVersionMeta[] = serverData.versions || []
             const merged = mergeVersions(
@@ -180,42 +240,12 @@ export const initializeStoreFromServer = async (forceRemoteSync = false) => {
               void backfillVersions(backlog, activeBookId)
             }
           }
-          if (serverData.bookTitle) {
-            updates.bookTitle = serverData.bookTitle
-            localStorage.setItem('web_canvas_book_title', serverData.bookTitle)
-          }
-          if (serverData.activeDocumentId) {
-            updates.activeDocumentId = serverData.activeDocumentId
-            localStorage.setItem('web_canvas_active_document_id', serverData.activeDocumentId)
-          }
-          if (serverData.activeProvider) {
-            updates.activeProvider = serverData.activeProvider
-            localStorage.setItem('web_canvas_active_provider', serverData.activeProvider)
-          }
-          if (serverData.providerConfigs) {
-            const currentConfigs = useAppStore.getState().providerConfigs || loadSavedConfigs()
-            const mergedConfigs = mergeProviderConfigs(currentConfigs, serverData.providerConfigs)
-            updates.providerConfigs = mergedConfigs
-            saveConfigsToCookie(mergedConfigs)
-          }
-          if (serverData.customSystemPrompts) {
-            updates.customSystemPrompts = serverData.customSystemPrompts
-            saveSystemPromptsToCookie(serverData.customSystemPrompts, serverData.activeSystemPromptId || 'prompt-none')
-          }
-          if (serverData.activeSystemPromptId) {
-            updates.activeSystemPromptId = serverData.activeSystemPromptId
-          }
-          if (serverData.theme) {
-            updates.theme = serverData.theme
-            localStorage.setItem('web_canvas_theme', serverData.theme)
-          }
-          if (serverData.messages) updates.messages = serverData.messages
-          if (serverData.debugMode !== undefined) {
-            updates.debugMode = serverData.debugMode
-            localStorage.setItem('web_canvas_debug_mode', String(serverData.debugMode))
-          }
+          Object.assign(updates, settingsFromServerBook(serverData, useAppStore.getState().providerConfigs))
 
-          useAppStore.setState({ ...updates, serverSaveStatus: 'saved', lastSyncedAt: new Date().toISOString(), lastSeenServerUpdatedAt: serverData.updatedAt || null })
+          // Applied with the auto-save running (switchBook pauses it for the
+          // same updates): the save this schedules sends the unsynced
+          // chapters the merge above kept.
+          useAppStore.setState({ ...updates, serverSaveStatus: 'saved', lastSeenServerUpdatedAt: serverData.updatedAt || null })
 
           // Lazy-load the active document's content
           const activeDocId = updates.activeDocumentId || serverData.activeDocumentId
@@ -256,25 +286,13 @@ export const initializeStoreFromServer = async (forceRemoteSync = false) => {
             body: JSON.stringify({
               id: activeBookId,
               title: state.bookTitle,
-              documents: state.documents.map(d => ({
-                id: d.id,
-                title: d.title,
-                content: d.content,
-                createdAt: d.createdAt,
-                updatedAt: d.updatedAt,
-              })),
+              documents: state.documents.map(newChapterBody),
               activeDocumentId: state.activeDocumentId,
-              activeProvider: state.activeProvider,
-              providerConfigs: state.providerConfigs,
-              customSystemPrompts: state.customSystemPrompts,
-              activeSystemPromptId: state.activeSystemPromptId,
-              theme: state.theme,
-              messages: state.messages,
-              debugMode: state.debugMode
+              ...bookSettingsBody(state)
             })
           })
           if (postRes.ok) {
-            useAppStore.setState({ serverSaveStatus: 'saved', lastSyncedAt: new Date().toISOString() })
+            useAppStore.setState({ serverSaveStatus: 'saved' })
           } else {
             useAppStore.setState({ serverSaveStatus: 'failed' })
           }

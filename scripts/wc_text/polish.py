@@ -1,12 +1,10 @@
-"""Port of src/utils/polish.ts — the polish pass's pure half: chunking, prompt,
-parsing, validation and reassembly."""
-import math
+"""The polish pass's pure half: chunking, prompt, parsing, validation and
+reassembly (Python-owned; formerly src/utils/polish.ts)."""
 import re
 from typing import Dict, List, Optional
 
-from .jsstr import js_replace
-from .llm_context import _js_trim
-from .paragraphs import top_level_blocks
+from .jsstr import js_replace, js_round, js_trim as _js_trim
+from .paragraphs import _decode_entities, top_level_blocks
 
 POLISH_CHUNK_CHARS = 1000
 POLISH_LENGTH_MIN = 0.9
@@ -24,11 +22,6 @@ _SENTENCE_RE = re.compile(r"[^。！？!?]+[。！？!?…”」]*")
 
 def bare(s: str) -> str:
     return _PUNCT_RE.sub("", s)
-
-
-def _decode_entities(s: str) -> str:
-    return (s.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">")
-            .replace("&quot;", '"').replace("&#39;", "'").replace("&amp;", "&"))
 
 
 def _text_of(html: str) -> str:
@@ -88,7 +81,7 @@ def validate_polished(draft: List[str], rewrite: List[str]) -> Dict:
         reasons.append("empty rewrite")
     if ratio < POLISH_LENGTH_MIN or ratio > POLISH_LENGTH_MAX:
         # Math.round: halves go toward +infinity.
-        reasons.append(f"length {'+' if ratio >= 1 else ''}{math.floor((ratio - 1) * 100 + 0.5)}%")
+        reasons.append(f"length {'+' if ratio >= 1 else ''}{js_round((ratio - 1) * 100)}%")
     out_bare = bare(out_text)
     lost = [m for m in _DIALOGUE_RE.finditer(in_text) if bare(m.group(1)) not in out_bare]
     if lost:

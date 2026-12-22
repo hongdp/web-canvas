@@ -166,19 +166,6 @@
   cursor: not-allowed;
 }
 
-.msg-attachment-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  font-size: 0.7rem;
-  padding: 0.15rem 0.4rem;
-  border-radius: 4px;
-  background-color: var(--bg-secondary);
-  border: 1px solid var(--border-color);
-  color: var(--text-muted);
-  margin-bottom: 0.5rem;
-}
-
 .animate-spin {
   animation: spin 1.5s linear infinite;
 }
@@ -206,20 +193,6 @@
   50% {
     opacity: .5;
   }
-}
-
-/* Summary queue feedback strip — the buttons are fire-and-forget, so this is
-   the only place the user learns that work was queued, finished, or failed. */
-.summary-status-strip {
-  padding: 0.35rem 1rem;
-  font-size: 0.7rem;
-  color: var(--text-secondary);
-  background-color: var(--bg-tertiary);
-  border-bottom: 1px solid var(--border-color);
-  display: flex;
-  align-items: center;
-  gap: 0.3rem;
-  flex-shrink: 0;
 }
 
 .sidebar-resize-handle {

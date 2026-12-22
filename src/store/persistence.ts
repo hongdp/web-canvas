@@ -1,6 +1,7 @@
 /**
  * Persistence layer for the app store.
- * Provides safe wrappers around localStorage, IndexedDB, and cookie access.
+ * Provides safe wrappers around localStorage and IndexedDB (the cookie
+ * helpers live in settingsPersistence).
  */
 import type { CanvasDocument } from '../types/document'
 
@@ -21,10 +22,7 @@ export const localStorage = {
     }
   },
   getItem: (key: string) => rawLocalStorage ? rawLocalStorage.getItem(key) : null,
-  removeItem: (key: string) => rawLocalStorage ? rawLocalStorage.removeItem(key) : undefined,
-  clear: () => rawLocalStorage ? rawLocalStorage.clear() : undefined,
-  key: (index: number) => rawLocalStorage ? rawLocalStorage.key(index) : null,
-  get length() { return rawLocalStorage ? rawLocalStorage.length : 0 }
+  removeItem: (key: string) => rawLocalStorage ? rawLocalStorage.removeItem(key) : undefined
 }
 
 // ── IndexedDB wrapper ─────────────────────────────────────────────────────────
@@ -299,19 +297,6 @@ export const flushPendingDocumentSave = (documents: CanvasDocument[]) => {
     saveDocsTimeout = null
     writeDocuments(documents)
   }
-}
-
-// ── Cookie helpers ────────────────────────────────────────────────────────────
-export const getCookie = (name: string): string | null => {
-  if (typeof document === 'undefined') return null
-  const nameEQ = name + '='
-  const ca = document.cookie.split(';')
-  for (let i = 0; i < ca.length; i++) {
-    let c = ca[i]
-    while (c.charAt(0) === ' ') c = c.substring(1, c.length)
-    if (c.indexOf(nameEQ) === 0) return decodeURIComponent(c.substring(nameEQ.length, c.length))
-  }
-  return null
 }
 
 // ── Retired settings ──────────────────────────────────────────────────────────

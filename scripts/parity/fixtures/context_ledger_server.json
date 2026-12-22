@@ -1,0 +1,4462 @@
+{
+ "module": "context_ledger_server",
+ "cases": {
+  "plan_ledger_turn": [
+   {
+    "input": [
+     {
+      "entries": []
+     },
+     [
+      "d1",
+      "d2"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     "d3"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [],
+     "appendedIds": [
+      "d1",
+      "d2"
+     ],
+     "drops": [],
+     "resendChars": 2100,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       }
+      ]
+     },
+     [
+      "d1",
+      "d2",
+      "d3"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     null
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       }
+      ]
+     },
+     "cachedPrefixCount": 3,
+     "cachedPrefixChars": 2400,
+     "resentIds": [],
+     "appendedIds": [],
+     "drops": [],
+     "resendChars": 0,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       }
+      ]
+     },
+     [
+      "d1",
+      "d3"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     null
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       }
+      ]
+     },
+     "cachedPrefixCount": 1,
+     "cachedPrefixChars": 100,
+     "resentIds": [
+      "d3"
+     ],
+     "appendedIds": [],
+     "drops": [
+      {
+       "id": "d2",
+       "reason": "user-removed"
+      }
+     ],
+     "resendChars": 300,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "old",
+        "chars": 100
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       }
+      ]
+     },
+     [
+      "d1",
+      "d2",
+      "d3"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     null
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       },
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [
+      "d2",
+      "d3"
+     ],
+     "appendedIds": [
+      "d1"
+     ],
+     "drops": [
+      {
+       "id": "d1",
+       "reason": "edited"
+      }
+     ],
+     "resendChars": 2400,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "old",
+        "chars": 100
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       }
+      ]
+     },
+     [
+      "d1",
+      "d2",
+      "d3"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     null,
+     {
+      "render": true
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "old",
+        "chars": 100,
+        "stale": true
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       },
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100,
+        "text": "[update:d1]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 3,
+     "cachedPrefixChars": 2400,
+     "resentIds": [],
+     "appendedIds": [],
+     "drops": [],
+     "resendChars": 100,
+     "updatedIds": [
+      "d1"
+     ],
+     "staleChars": 100
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       },
+       {
+        "id": "d2",
+        "hash": "old",
+        "chars": 2000
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       }
+      ]
+     },
+     [
+      "d1",
+      "d2",
+      "d3"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     null,
+     {
+      "render": true
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300,
+        "text": "[fresh:d3]"
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000,
+        "text": "[fresh:d2]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 1,
+     "cachedPrefixChars": 100,
+     "resentIds": [
+      "d3"
+     ],
+     "appendedIds": [
+      "d2"
+     ],
+     "drops": [
+      {
+       "id": "d2",
+       "reason": "edited"
+      }
+     ],
+     "resendChars": 2300,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       }
+      ]
+     },
+     [
+      "d1",
+      "d2",
+      "d3"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     "d2",
+     {
+      "render": true
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300,
+        "text": "[fresh:d3]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 1,
+     "cachedPrefixChars": 100,
+     "resentIds": [
+      "d3"
+     ],
+     "appendedIds": [],
+     "drops": [
+      {
+       "id": "d2",
+       "reason": "now-active"
+      }
+     ],
+     "resendChars": 300,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "old",
+        "chars": 100,
+        "stale": true
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       },
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100,
+        "text": "[update:d1]"
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       }
+      ]
+     },
+     [
+      "d1",
+      "d2",
+      "d3",
+      "d4"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     null,
+     {
+      "render": true,
+      "maxStaleChars": 50
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000,
+        "text": "[fresh:d2]"
+       },
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100,
+        "text": "[fresh:d1]"
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300,
+        "text": "[fresh:d3]"
+       },
+       {
+        "id": "d4",
+        "hash": "h4",
+        "chars": 400,
+        "text": "[fresh:d4]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [
+      "d2",
+      "d1",
+      "d3"
+     ],
+     "appendedIds": [
+      "d4"
+     ],
+     "drops": [],
+     "resendChars": 2800,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "old",
+        "chars": 100,
+        "stale": true
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       },
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100,
+        "text": "[update:d1]"
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       }
+      ]
+     },
+     [
+      "d1",
+      "d2",
+      "d3",
+      "d4"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     null,
+     {
+      "render": true
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "old",
+        "chars": 100,
+        "stale": true
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       },
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100,
+        "text": "[update:d1]"
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       },
+       {
+        "id": "d4",
+        "hash": "h4",
+        "chars": 400,
+        "text": "[fresh:d4]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 4,
+     "cachedPrefixChars": 2500,
+     "resentIds": [],
+     "appendedIds": [
+      "d4"
+     ],
+     "drops": [],
+     "resendChars": 400,
+     "updatedIds": [],
+     "staleChars": 100
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "gone",
+        "hash": "g",
+        "chars": 10
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       }
+      ]
+     },
+     [
+      "d2",
+      "d2",
+      "d4",
+      "nope"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     "d4"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [
+      "d2"
+     ],
+     "appendedIds": [],
+     "drops": [
+      {
+       "id": "gone",
+       "reason": "user-removed"
+      }
+     ],
+     "resendChars": 2000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "d2",
+        "hash": "old",
+        "chars": 2000
+       },
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       }
+      ]
+     },
+     [
+      "d1",
+      "d2"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     null,
+     {
+      "render": true
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100,
+        "text": "[fresh:d1]"
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000,
+        "text": "[fresh:d2]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [
+      "d1"
+     ],
+     "appendedIds": [
+      "d2"
+     ],
+     "drops": [
+      {
+       "id": "d2",
+       "reason": "edited"
+      }
+     ],
+     "resendChars": 2100,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       }
+      ]
+     },
+     [
+      "d1",
+      "d3"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     "d2",
+     {
+      "render": true,
+      "keepIds": [
+       "d2"
+      ]
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       },
+       {
+        "id": "d2",
+        "hash": "h2",
+        "chars": 2000
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       }
+      ]
+     },
+     "cachedPrefixCount": 3,
+     "cachedPrefixChars": 2400,
+     "resentIds": [],
+     "appendedIds": [],
+     "drops": [],
+     "resendChars": 0,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       },
+       {
+        "id": "d2",
+        "hash": "old",
+        "chars": 2000
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       }
+      ]
+     },
+     [
+      "d1",
+      "d3"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     "d2",
+     {
+      "render": true,
+      "keepIds": [
+       "d2"
+      ]
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       },
+       {
+        "id": "d2",
+        "hash": "old",
+        "chars": 2000
+       },
+       {
+        "id": "d3",
+        "hash": "h3",
+        "chars": 300
+       }
+      ]
+     },
+     "cachedPrefixCount": 3,
+     "cachedPrefixChars": 2400,
+     "resentIds": [],
+     "appendedIds": [],
+     "drops": [],
+     "resendChars": 0,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "gone",
+        "hash": "g",
+        "chars": 10
+       },
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       }
+      ]
+     },
+     [
+      "d1"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     "gone",
+     {
+      "keepIds": [
+       "gone"
+      ]
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [
+      "d1"
+     ],
+     "appendedIds": [],
+     "drops": [
+      {
+       "id": "gone",
+       "reason": "now-active"
+      }
+     ],
+     "resendChars": 100,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": []
+     },
+     [
+      "d1"
+     ],
+     [
+      {
+       "id": "d1",
+       "chars": 100,
+       "hash": "h1"
+      },
+      {
+       "id": "d2",
+       "chars": 2000,
+       "hash": "h2"
+      },
+      {
+       "id": "d3",
+       "chars": 300,
+       "hash": "h3"
+      },
+      {
+       "id": "d4",
+       "chars": 400,
+       "hash": "h4"
+      }
+     ],
+     "d2",
+     {
+      "render": true,
+      "keepIds": [
+       "d2"
+      ]
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "d1",
+        "hash": "h1",
+        "chars": 100,
+        "text": "[fresh:d1]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [],
+     "appendedIds": [
+      "d1"
+     ],
+     "drops": [],
+     "resendChars": 100,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       }
+      ]
+     },
+     [
+      "a",
+      "b",
+      "c"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "60nzpk-10"
+      },
+      {
+       "id": "b",
+       "chars": 1000,
+       "hash": "1455ziv-10"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "z13vze-10"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "wxofv5-10"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "b46hto-10"
+      }
+     ],
+     null
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       }
+      ]
+     },
+     "cachedPrefixCount": 2,
+     "cachedPrefixChars": 2000,
+     "resentIds": [],
+     "appendedIds": [
+      "c"
+     ],
+     "drops": [],
+     "resendChars": 1000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       }
+      ]
+     },
+     [
+      "c",
+      "a",
+      "b"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "60nzpk-10"
+      },
+      {
+       "id": "b",
+       "chars": 1000,
+       "hash": "1455ziv-10"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "z13vze-10"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "wxofv5-10"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "b46hto-10"
+      }
+     ],
+     null
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       }
+      ]
+     },
+     "cachedPrefixCount": 3,
+     "cachedPrefixChars": 3000,
+     "resentIds": [],
+     "appendedIds": [],
+     "drops": [],
+     "resendChars": 0,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       }
+      ]
+     },
+     [
+      "a",
+      "b",
+      "c"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "60nzpk-10"
+      },
+      {
+       "id": "b",
+       "chars": 1000,
+       "hash": "1455ziv-10"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "z13vze-10"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "wxofv5-10"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "b46hto-10"
+      }
+     ],
+     null
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       }
+      ]
+     },
+     "cachedPrefixCount": 3,
+     "cachedPrefixChars": 3000,
+     "resentIds": [],
+     "appendedIds": [],
+     "drops": [],
+     "resendChars": 0,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       }
+      ]
+     },
+     [
+      "a",
+      "b"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "60nzpk-10"
+      },
+      {
+       "id": "b",
+       "chars": 1000,
+       "hash": "1455ziv-10"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "z13vze-10"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "wxofv5-10"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "b46hto-10"
+      }
+     ],
+     "c"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       }
+      ]
+     },
+     "cachedPrefixCount": 2,
+     "cachedPrefixChars": 2000,
+     "resentIds": [],
+     "appendedIds": [],
+     "drops": [
+      {
+       "id": "c",
+       "reason": "now-active"
+      }
+     ],
+     "resendChars": 0,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       },
+       {
+        "id": "d",
+        "hash": "wxofv5-10",
+        "chars": 1000
+       },
+       {
+        "id": "e",
+        "hash": "b46hto-10",
+        "chars": 1000
+       }
+      ]
+     },
+     [
+      "a",
+      "b",
+      "d",
+      "e"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "60nzpk-10"
+      },
+      {
+       "id": "b",
+       "chars": 1000,
+       "hash": "1455ziv-10"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "z13vze-10"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "wxofv5-10"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "b46hto-10"
+      }
+     ],
+     "c"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       },
+       {
+        "id": "d",
+        "hash": "wxofv5-10",
+        "chars": 1000
+       },
+       {
+        "id": "e",
+        "hash": "b46hto-10",
+        "chars": 1000
+       }
+      ]
+     },
+     "cachedPrefixCount": 2,
+     "cachedPrefixChars": 2000,
+     "resentIds": [
+      "d",
+      "e"
+     ],
+     "appendedIds": [],
+     "drops": [
+      {
+       "id": "c",
+       "reason": "now-active"
+      }
+     ],
+     "resendChars": 2000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       }
+      ]
+     },
+     [
+      "a",
+      "b",
+      "c"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "60nzpk-10"
+      },
+      {
+       "id": "b",
+       "chars": 1000,
+       "hash": "1455ziv-10"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "z13vze-10"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "wxofv5-10"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "b46hto-10"
+      }
+     ],
+     "b"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       }
+      ]
+     },
+     "cachedPrefixCount": 1,
+     "cachedPrefixChars": 1000,
+     "resentIds": [
+      "c"
+     ],
+     "appendedIds": [],
+     "drops": [
+      {
+       "id": "b",
+       "reason": "now-active"
+      }
+     ],
+     "resendChars": 1000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       }
+      ]
+     },
+     [
+      "a",
+      "b",
+      "x"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "60nzpk-10"
+      },
+      {
+       "id": "b",
+       "chars": 1000,
+       "hash": "1455ziv-10"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "z13vze-10"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "wxofv5-10"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "b46hto-10"
+      },
+      {
+       "id": "x",
+       "chars": 500,
+       "hash": "1y7mkjr-1"
+      }
+     ],
+     "c"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       },
+       {
+        "id": "x",
+        "hash": "1y7mkjr-1",
+        "chars": 500
+       }
+      ]
+     },
+     "cachedPrefixCount": 2,
+     "cachedPrefixChars": 2000,
+     "resentIds": [],
+     "appendedIds": [
+      "x"
+     ],
+     "drops": [
+      {
+       "id": "c",
+       "reason": "now-active"
+      }
+     ],
+     "resendChars": 500,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       }
+      ]
+     },
+     [
+      "a",
+      "b",
+      "c"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "60nzpk-10"
+      },
+      {
+       "id": "b",
+       "chars": 23,
+       "hash": "g7zlb0-23"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "z13vze-10"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "wxofv5-10"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "b46hto-10"
+      }
+     ],
+     null
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "g7zlb0-23",
+        "chars": 23
+       }
+      ]
+     },
+     "cachedPrefixCount": 1,
+     "cachedPrefixChars": 1000,
+     "resentIds": [
+      "c"
+     ],
+     "appendedIds": [
+      "b"
+     ],
+     "drops": [
+      {
+       "id": "b",
+       "reason": "edited"
+      }
+     ],
+     "resendChars": 1023,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       }
+      ]
+     },
+     [
+      "a",
+      "c"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "60nzpk-10"
+      },
+      {
+       "id": "b",
+       "chars": 1000,
+       "hash": "1455ziv-10"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "z13vze-10"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "wxofv5-10"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "b46hto-10"
+      }
+     ],
+     null
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       }
+      ]
+     },
+     "cachedPrefixCount": 1,
+     "cachedPrefixChars": 1000,
+     "resentIds": [
+      "c"
+     ],
+     "appendedIds": [],
+     "drops": [
+      {
+       "id": "b",
+       "reason": "user-removed"
+      }
+     ],
+     "resendChars": 1000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       }
+      ]
+     },
+     [
+      "a",
+      "c"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "60nzpk-10"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "z13vze-10"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "wxofv5-10"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "b46hto-10"
+      }
+     ],
+     null
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       },
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       }
+      ]
+     },
+     "cachedPrefixCount": 1,
+     "cachedPrefixChars": 1000,
+     "resentIds": [
+      "c"
+     ],
+     "appendedIds": [],
+     "drops": [
+      {
+       "id": "b",
+       "reason": "user-removed"
+      }
+     ],
+     "resendChars": 1000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": []
+     },
+     [
+      "c",
+      "a"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "60nzpk-10"
+      },
+      {
+       "id": "b",
+       "chars": 1000,
+       "hash": "1455ziv-10"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "z13vze-10"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "wxofv5-10"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "b46hto-10"
+      }
+     ],
+     "b"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "c",
+        "hash": "z13vze-10",
+        "chars": 1000
+       },
+       {
+        "id": "a",
+        "hash": "60nzpk-10",
+        "chars": 1000
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [],
+     "appendedIds": [
+      "c",
+      "a"
+     ],
+     "drops": [],
+     "resendChars": 2000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": []
+     },
+     [
+      "a",
+      "b"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "60nzpk-10"
+      },
+      {
+       "id": "b",
+       "chars": 1000,
+       "hash": "1455ziv-10"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "z13vze-10"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "wxofv5-10"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "b46hto-10"
+      }
+     ],
+     "a"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "b",
+        "hash": "1455ziv-10",
+        "chars": 1000
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [],
+     "appendedIds": [
+      "b"
+     ],
+     "drops": [],
+     "resendChars": 1000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": []
+     },
+     [
+      "ch7",
+      "ch8",
+      "outline"
+     ],
+     [
+      {
+       "id": "outline",
+       "chars": 3000,
+       "hash": "aic4s9-10"
+      },
+      {
+       "id": "ch7",
+       "chars": 9000,
+       "hash": "jufgjf-3"
+      },
+      {
+       "id": "ch8",
+       "chars": 9000,
+       "hash": "j0gngi-3"
+      },
+      {
+       "id": "ch9",
+       "chars": 500,
+       "hash": "jag95h-3"
+      }
+     ],
+     "ch9"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "ch7",
+        "hash": "jufgjf-3",
+        "chars": 9000
+       },
+       {
+        "id": "ch8",
+        "hash": "j0gngi-3",
+        "chars": 9000
+       },
+       {
+        "id": "outline",
+        "hash": "aic4s9-10",
+        "chars": 3000
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [],
+     "appendedIds": [
+      "ch7",
+      "ch8",
+      "outline"
+     ],
+     "drops": [],
+     "resendChars": 21000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "ch7",
+        "hash": "jufgjf-3",
+        "chars": 9000
+       },
+       {
+        "id": "ch8",
+        "hash": "j0gngi-3",
+        "chars": 9000
+       },
+       {
+        "id": "outline",
+        "hash": "aic4s9-10",
+        "chars": 3000
+       }
+      ]
+     },
+     [
+      "ch7",
+      "ch8",
+      "outline"
+     ],
+     [
+      {
+       "id": "outline",
+       "chars": 3000,
+       "hash": "aic4s9-10"
+      },
+      {
+       "id": "ch7",
+       "chars": 9000,
+       "hash": "jufgjf-3"
+      },
+      {
+       "id": "ch8",
+       "chars": 9000,
+       "hash": "j0gngi-3"
+      },
+      {
+       "id": "ch9",
+       "chars": 500,
+       "hash": "jag95h-3"
+      }
+     ],
+     "ch9"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "ch7",
+        "hash": "jufgjf-3",
+        "chars": 9000
+       },
+       {
+        "id": "ch8",
+        "hash": "j0gngi-3",
+        "chars": 9000
+       },
+       {
+        "id": "outline",
+        "hash": "aic4s9-10",
+        "chars": 3000
+       }
+      ]
+     },
+     "cachedPrefixCount": 3,
+     "cachedPrefixChars": 21000,
+     "resentIds": [],
+     "appendedIds": [],
+     "drops": [],
+     "resendChars": 0,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "ch7",
+        "hash": "jufgjf-3",
+        "chars": 9000
+       },
+       {
+        "id": "ch8",
+        "hash": "j0gngi-3",
+        "chars": 9000
+       },
+       {
+        "id": "outline",
+        "hash": "aic4s9-10",
+        "chars": 3000
+       }
+      ]
+     },
+     [
+      "ch7",
+      "ch8",
+      "ch9"
+     ],
+     [
+      {
+       "id": "outline",
+       "chars": 3000,
+       "hash": "aic4s9-10"
+      },
+      {
+       "id": "ch7",
+       "chars": 9000,
+       "hash": "jufgjf-3"
+      },
+      {
+       "id": "ch8",
+       "chars": 9000,
+       "hash": "j0gngi-3"
+      },
+      {
+       "id": "ch9",
+       "chars": 500,
+       "hash": "jag95h-3"
+      }
+     ],
+     "outline"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "ch7",
+        "hash": "jufgjf-3",
+        "chars": 9000
+       },
+       {
+        "id": "ch8",
+        "hash": "j0gngi-3",
+        "chars": 9000
+       },
+       {
+        "id": "ch9",
+        "hash": "jag95h-3",
+        "chars": 500
+       }
+      ]
+     },
+     "cachedPrefixCount": 2,
+     "cachedPrefixChars": 18000,
+     "resentIds": [],
+     "appendedIds": [
+      "ch9"
+     ],
+     "drops": [
+      {
+       "id": "outline",
+       "reason": "now-active"
+      }
+     ],
+     "resendChars": 500,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": []
+     },
+     [
+      "ch7",
+      "ch8"
+     ],
+     [
+      {
+       "id": "outline",
+       "chars": 3000,
+       "hash": "aic4s9-10"
+      },
+      {
+       "id": "ch7",
+       "chars": 9000,
+       "hash": "jufgjf-3"
+      },
+      {
+       "id": "ch8",
+       "chars": 9000,
+       "hash": "j0gngi-3"
+      },
+      {
+       "id": "ch9",
+       "chars": 500,
+       "hash": "jag95h-3"
+      }
+     ],
+     "outline"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "ch7",
+        "hash": "jufgjf-3",
+        "chars": 9000
+       },
+       {
+        "id": "ch8",
+        "hash": "j0gngi-3",
+        "chars": 9000
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [],
+     "appendedIds": [
+      "ch7",
+      "ch8"
+     ],
+     "drops": [],
+     "resendChars": 18000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "ch7",
+        "hash": "jufgjf-3",
+        "chars": 9000
+       },
+       {
+        "id": "ch8",
+        "hash": "j0gngi-3",
+        "chars": 9000
+       }
+      ]
+     },
+     [
+      "ch7",
+      "ch8",
+      "outline"
+     ],
+     [
+      {
+       "id": "outline",
+       "chars": 3000,
+       "hash": "9odbpc-10"
+      },
+      {
+       "id": "ch7",
+       "chars": 9000,
+       "hash": "jufgjf-3"
+      },
+      {
+       "id": "ch8",
+       "chars": 9000,
+       "hash": "j0gngi-3"
+      },
+      {
+       "id": "ch9",
+       "chars": 500,
+       "hash": "jag95h-3"
+      }
+     ],
+     "ch9"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "ch7",
+        "hash": "jufgjf-3",
+        "chars": 9000
+       },
+       {
+        "id": "ch8",
+        "hash": "j0gngi-3",
+        "chars": 9000
+       },
+       {
+        "id": "outline",
+        "hash": "9odbpc-10",
+        "chars": 3000
+       }
+      ]
+     },
+     "cachedPrefixCount": 2,
+     "cachedPrefixChars": 18000,
+     "resentIds": [],
+     "appendedIds": [
+      "outline"
+     ],
+     "drops": [],
+     "resendChars": 3000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": []
+     },
+     [
+      "ch7",
+      "ch8",
+      "outline"
+     ],
+     [
+      {
+       "id": "outline",
+       "chars": 3000,
+       "hash": "aic4s9-10"
+      },
+      {
+       "id": "ch7",
+       "chars": 9000,
+       "hash": "jufgjf-3"
+      },
+      {
+       "id": "ch8",
+       "chars": 9000,
+       "hash": "j0gngi-3"
+      },
+      {
+       "id": "ch9",
+       "chars": 500,
+       "hash": "jag95h-3"
+      }
+     ],
+     "ch9"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "ch7",
+        "hash": "jufgjf-3",
+        "chars": 9000
+       },
+       {
+        "id": "ch8",
+        "hash": "j0gngi-3",
+        "chars": 9000
+       },
+       {
+        "id": "outline",
+        "hash": "aic4s9-10",
+        "chars": 3000
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [],
+     "appendedIds": [
+      "ch7",
+      "ch8",
+      "outline"
+     ],
+     "drops": [],
+     "resendChars": 21000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "ch7",
+        "hash": "jufgjf-3",
+        "chars": 9000
+       },
+       {
+        "id": "ch8",
+        "hash": "j0gngi-3",
+        "chars": 9000
+       },
+       {
+        "id": "outline",
+        "hash": "aic4s9-10",
+        "chars": 3000
+       }
+      ]
+     },
+     [
+      "ch8",
+      "outline"
+     ],
+     [
+      {
+       "id": "outline",
+       "chars": 3000,
+       "hash": "aic4s9-10"
+      },
+      {
+       "id": "ch7",
+       "chars": 9000,
+       "hash": "jufgjf-3"
+      },
+      {
+       "id": "ch8",
+       "chars": 9000,
+       "hash": "j0gngi-3"
+      },
+      {
+       "id": "ch9",
+       "chars": 500,
+       "hash": "jag95h-3"
+      }
+     ],
+     "ch7"
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "ch8",
+        "hash": "j0gngi-3",
+        "chars": 9000
+       },
+       {
+        "id": "outline",
+        "hash": "aic4s9-10",
+        "chars": 3000
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [
+      "ch8",
+      "outline"
+     ],
+     "appendedIds": [],
+     "drops": [
+      {
+       "id": "ch7",
+       "reason": "now-active"
+      }
+     ],
+     "resendChars": 12000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": []
+     },
+     [
+      "a",
+      "outline",
+      "c",
+      "d"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "7t47mv-2"
+      },
+      {
+       "id": "outline",
+       "chars": 1000,
+       "hash": "8xnr0d-2"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "11s3ljt-2"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "11rlmg6-2"
+      }
+     ],
+     null,
+     {
+      "bodies": {
+       "a": "a1",
+       "outline": "o1",
+       "c": "c1",
+       "d": "d1"
+      }
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 1000,
+        "text": "[fresh:outline:o1]"
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [],
+     "appendedIds": [
+      "a",
+      "outline",
+      "c",
+      "d"
+     ],
+     "drops": [],
+     "resendChars": 4000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 1000,
+        "text": "[fresh:outline:o1]"
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       }
+      ]
+     },
+     [
+      "a",
+      "outline",
+      "c",
+      "d"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "7t47mv-2"
+      },
+      {
+       "id": "outline",
+       "chars": 1000,
+       "hash": "83oxxg-2"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "11s3ljt-2"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "11rlmg6-2"
+      }
+     ],
+     null,
+     {
+      "bodies": {
+       "a": "a1",
+       "outline": "o2",
+       "c": "c1",
+       "d": "d1"
+      }
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 1000,
+        "text": "[fresh:outline:o1]",
+        "stale": true
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       },
+       {
+        "id": "outline",
+        "hash": "83oxxg-2",
+        "chars": 1000,
+        "text": "[update:outline:o2]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 4,
+     "cachedPrefixChars": 4000,
+     "resentIds": [],
+     "appendedIds": [],
+     "drops": [],
+     "resendChars": 1000,
+     "updatedIds": [
+      "outline"
+     ],
+     "staleChars": 1000
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": []
+     },
+     [
+      "a",
+      "b",
+      "outline"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "7t47mv-2"
+      },
+      {
+       "id": "b",
+       "chars": 1000,
+       "hash": "12w55to-2"
+      },
+      {
+       "id": "outline",
+       "chars": 1000,
+       "hash": "8xnr0d-2"
+      }
+     ],
+     null,
+     {
+      "bodies": {
+       "a": "a1",
+       "b": "b1",
+       "outline": "o1"
+      }
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "b",
+        "hash": "12w55to-2",
+        "chars": 1000,
+        "text": "[fresh:b:b1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 1000,
+        "text": "[fresh:outline:o1]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [],
+     "appendedIds": [
+      "a",
+      "b",
+      "outline"
+     ],
+     "drops": [],
+     "resendChars": 3000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "b",
+        "hash": "12w55to-2",
+        "chars": 1000,
+        "text": "[fresh:b:b1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 1000,
+        "text": "[fresh:outline:o1]"
+       }
+      ]
+     },
+     [
+      "a",
+      "b",
+      "outline"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "7t47mv-2"
+      },
+      {
+       "id": "b",
+       "chars": 1000,
+       "hash": "12w55to-2"
+      },
+      {
+       "id": "outline",
+       "chars": 1000,
+       "hash": "83oxxg-2"
+      }
+     ],
+     null,
+     {
+      "bodies": {
+       "a": "a1",
+       "b": "b1",
+       "outline": "o2"
+      }
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "b",
+        "hash": "12w55to-2",
+        "chars": 1000,
+        "text": "[fresh:b:b1]"
+       },
+       {
+        "id": "outline",
+        "hash": "83oxxg-2",
+        "chars": 1000,
+        "text": "[fresh:outline:o2]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 2,
+     "cachedPrefixChars": 2000,
+     "resentIds": [],
+     "appendedIds": [
+      "outline"
+     ],
+     "drops": [
+      {
+       "id": "outline",
+       "reason": "edited"
+      }
+     ],
+     "resendChars": 1000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 1000,
+        "text": "[fresh:outline:o1]"
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       }
+      ]
+     },
+     [
+      "a",
+      "outline",
+      "c",
+      "d"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "7t47mv-2"
+      },
+      {
+       "id": "outline",
+       "chars": 1000,
+       "hash": "83oxxg-2"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "11s3ljt-2"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "11rlmg6-2"
+      }
+     ],
+     null,
+     {
+      "bodies": {
+       "a": "a1",
+       "outline": "o2",
+       "c": "c1",
+       "d": "d1"
+      },
+      "maxStaleChars": 500
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       },
+       {
+        "id": "outline",
+        "hash": "83oxxg-2",
+        "chars": 1000,
+        "text": "[fresh:outline:o2]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 1,
+     "cachedPrefixChars": 1000,
+     "resentIds": [
+      "c",
+      "d"
+     ],
+     "appendedIds": [
+      "outline"
+     ],
+     "drops": [
+      {
+       "id": "outline",
+       "reason": "edited"
+      }
+     ],
+     "resendChars": 3000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": []
+     },
+     [
+      "a",
+      "outline",
+      "c",
+      "d",
+      "e"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "7t47mv-2"
+      },
+      {
+       "id": "outline",
+       "chars": 300,
+       "hash": "8xnr0d-2"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "11s3ljt-2"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "11rlmg6-2"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "10nk26b-2"
+      }
+     ],
+     null,
+     {
+      "bodies": {
+       "a": "a1",
+       "outline": "o1",
+       "c": "c1",
+       "d": "d1",
+       "e": "e1"
+      }
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 300,
+        "text": "[fresh:outline:o1]"
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       },
+       {
+        "id": "e",
+        "hash": "10nk26b-2",
+        "chars": 1000,
+        "text": "[fresh:e:e1]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 0,
+     "cachedPrefixChars": 0,
+     "resentIds": [],
+     "appendedIds": [
+      "a",
+      "outline",
+      "c",
+      "d",
+      "e"
+     ],
+     "drops": [],
+     "resendChars": 4300,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 300,
+        "text": "[fresh:outline:o1]"
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       },
+       {
+        "id": "e",
+        "hash": "10nk26b-2",
+        "chars": 1000,
+        "text": "[fresh:e:e1]"
+       }
+      ]
+     },
+     [
+      "a",
+      "outline",
+      "c",
+      "d",
+      "e"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "7t47mv-2"
+      },
+      {
+       "id": "outline",
+       "chars": 300,
+       "hash": "83oxxg-2"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "11s3ljt-2"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "11rlmg6-2"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "10nk26b-2"
+      }
+     ],
+     null,
+     {
+      "bodies": {
+       "a": "a1",
+       "outline": "o2",
+       "c": "c1",
+       "d": "d1",
+       "e": "e1"
+      }
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 300,
+        "text": "[fresh:outline:o1]",
+        "stale": true
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       },
+       {
+        "id": "e",
+        "hash": "10nk26b-2",
+        "chars": 1000,
+        "text": "[fresh:e:e1]"
+       },
+       {
+        "id": "outline",
+        "hash": "83oxxg-2",
+        "chars": 300,
+        "text": "[update:outline:o2]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 5,
+     "cachedPrefixChars": 4300,
+     "resentIds": [],
+     "appendedIds": [],
+     "drops": [],
+     "resendChars": 300,
+     "updatedIds": [
+      "outline"
+     ],
+     "staleChars": 300
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 300,
+        "text": "[fresh:outline:o1]",
+        "stale": true
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       },
+       {
+        "id": "e",
+        "hash": "10nk26b-2",
+        "chars": 1000,
+        "text": "[fresh:e:e1]"
+       },
+       {
+        "id": "outline",
+        "hash": "83oxxg-2",
+        "chars": 300,
+        "text": "[update:outline:o2]"
+       }
+      ]
+     },
+     [
+      "a",
+      "outline",
+      "c",
+      "d",
+      "e"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "7t47mv-2"
+      },
+      {
+       "id": "outline",
+       "chars": 300,
+       "hash": "83oxxg-2"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "11s3ljt-2"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "11rlmg6-2"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "10nk26b-2"
+      }
+     ],
+     null,
+     {
+      "bodies": {
+       "a": "a1",
+       "outline": "o2",
+       "c": "c1",
+       "d": "d1",
+       "e": "e1"
+      }
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 300,
+        "text": "[fresh:outline:o1]",
+        "stale": true
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       },
+       {
+        "id": "e",
+        "hash": "10nk26b-2",
+        "chars": 1000,
+        "text": "[fresh:e:e1]"
+       },
+       {
+        "id": "outline",
+        "hash": "83oxxg-2",
+        "chars": 300,
+        "text": "[update:outline:o2]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 6,
+     "cachedPrefixChars": 4600,
+     "resentIds": [],
+     "appendedIds": [],
+     "drops": [],
+     "resendChars": 0,
+     "updatedIds": [],
+     "staleChars": 300
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 300,
+        "text": "[fresh:outline:o1]",
+        "stale": true
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       },
+       {
+        "id": "e",
+        "hash": "10nk26b-2",
+        "chars": 1000,
+        "text": "[fresh:e:e1]"
+       },
+       {
+        "id": "outline",
+        "hash": "83oxxg-2",
+        "chars": 300,
+        "text": "[update:outline:o2]"
+       }
+      ]
+     },
+     [
+      "a",
+      "outline",
+      "c",
+      "d",
+      "e"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "7t47mv-2"
+      },
+      {
+       "id": "outline",
+       "chars": 300,
+       "hash": "8dojmf-2"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "11s3ljt-2"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "11rlmg6-2"
+      },
+      {
+       "id": "e",
+       "chars": 1000,
+       "hash": "10nk26b-2"
+      }
+     ],
+     null,
+     {
+      "bodies": {
+       "a": "a1",
+       "outline": "o3",
+       "c": "c1",
+       "d": "d1",
+       "e": "e1"
+      }
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 300,
+        "text": "[fresh:outline:o1]",
+        "stale": true
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       },
+       {
+        "id": "e",
+        "hash": "10nk26b-2",
+        "chars": 1000,
+        "text": "[fresh:e:e1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8dojmf-2",
+        "chars": 300,
+        "text": "[update:outline:o3]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 5,
+     "cachedPrefixChars": 4300,
+     "resentIds": [],
+     "appendedIds": [
+      "outline"
+     ],
+     "drops": [
+      {
+       "id": "outline",
+       "reason": "edited"
+      }
+     ],
+     "resendChars": 300,
+     "updatedIds": [],
+     "staleChars": 300
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 1000,
+        "text": "[fresh:outline:o1]",
+        "stale": true
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       },
+       {
+        "id": "outline",
+        "hash": "83oxxg-2",
+        "chars": 1000,
+        "text": "[update:outline:o2]"
+       }
+      ]
+     },
+     [
+      "a",
+      "c",
+      "d"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "7t47mv-2"
+      },
+      {
+       "id": "outline",
+       "chars": 1000,
+       "hash": "83oxxg-2"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "11s3ljt-2"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "11rlmg6-2"
+      }
+     ],
+     "outline",
+     {
+      "bodies": {
+       "a": "a1",
+       "outline": "o2",
+       "c": "c1",
+       "d": "d1"
+      }
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 1,
+     "cachedPrefixChars": 1000,
+     "resentIds": [
+      "c",
+      "d"
+     ],
+     "appendedIds": [],
+     "drops": [
+      {
+       "id": "outline",
+       "reason": "now-active"
+      }
+     ],
+     "resendChars": 2000,
+     "updatedIds": [],
+     "staleChars": 0
+    }
+   },
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 1000,
+        "text": "[fresh:outline:o1]",
+        "stale": true
+       },
+       {
+        "id": "c",
+        "hash": "11s3ljt-2",
+        "chars": 1000,
+        "text": "[fresh:c:c1]"
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       },
+       {
+        "id": "outline",
+        "hash": "83oxxg-2",
+        "chars": 1000,
+        "text": "[update:outline:o2]"
+       }
+      ]
+     },
+     [
+      "a",
+      "outline",
+      "d"
+     ],
+     [
+      {
+       "id": "a",
+       "chars": 1000,
+       "hash": "7t47mv-2"
+      },
+      {
+       "id": "outline",
+       "chars": 1000,
+       "hash": "83oxxg-2"
+      },
+      {
+       "id": "c",
+       "chars": 1000,
+       "hash": "11s3ljt-2"
+      },
+      {
+       "id": "d",
+       "chars": 1000,
+       "hash": "11rlmg6-2"
+      }
+     ],
+     null,
+     {
+      "bodies": {
+       "a": "a1",
+       "outline": "o2",
+       "c": "c1",
+       "d": "d1"
+      }
+     }
+    ],
+    "output": {
+     "ledger": {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "7t47mv-2",
+        "chars": 1000,
+        "text": "[fresh:a:a1]"
+       },
+       {
+        "id": "outline",
+        "hash": "8xnr0d-2",
+        "chars": 1000,
+        "text": "[fresh:outline:o1]",
+        "stale": true
+       },
+       {
+        "id": "d",
+        "hash": "11rlmg6-2",
+        "chars": 1000,
+        "text": "[fresh:d:d1]"
+       },
+       {
+        "id": "outline",
+        "hash": "83oxxg-2",
+        "chars": 1000,
+        "text": "[update:outline:o2]"
+       }
+      ]
+     },
+     "cachedPrefixCount": 2,
+     "cachedPrefixChars": 2000,
+     "resentIds": [
+      "d",
+      "outline"
+     ],
+     "appendedIds": [],
+     "drops": [
+      {
+       "id": "c",
+       "reason": "user-removed"
+      }
+     ],
+     "resendChars": 2000,
+     "updatedIds": [],
+     "staleChars": 1000
+    }
+   }
+  ],
+  "ledger_chapter_ids": [
+   {
+    "input": [
+     {
+      "entries": [
+       {
+        "id": "a",
+        "hash": "",
+        "chars": 1
+       },
+       {
+        "id": "b",
+        "hash": "",
+        "chars": 1
+       },
+       {
+        "id": "a",
+        "hash": "",
+        "chars": 1
+       }
+      ]
+     }
+    ],
+    "output": [
+     "a",
+     "b"
+    ]
+   },
+   {
+    "input": [
+     {
+      "entries": []
+     }
+    ],
+    "output": []
+   }
+  ],
+  "order_admissions_by_stability": [
+   {
+    "input": [
+     [
+      "a",
+      "b",
+      "c",
+      "d"
+     ],
+     [
+      {
+       "id": "a",
+       "updatedAt": "2026-01-05T00:00:00.000Z"
+      },
+      {
+       "id": "b",
+       "updatedAt": "2025-12-01T00:00:00Z"
+      },
+      {
+       "id": "c"
+      },
+      {
+       "id": "d",
+       "updatedAt": "2025-12-01T00:00:00Z"
+      }
+     ],
+     [
+      "c",
+      "d",
+      "b",
+      "a"
+     ],
+     "c"
+    ],
+    "output": [
+     "c",
+     "b",
+     "d",
+     "a"
+    ]
+   },
+   {
+    "input": [
+     [
+      "a",
+      "b",
+      "c",
+      "d"
+     ],
+     [
+      {
+       "id": "a",
+       "updatedAt": "2026-01-05T00:00:00.000Z"
+      },
+      {
+       "id": "b",
+       "updatedAt": "not-a-date"
+      },
+      {
+       "id": "c",
+       "updatedAt": "2025-06-01"
+      },
+      {
+       "id": "d",
+       "updatedAt": "2025-12-01T00:00:00Z"
+      }
+     ],
+     [
+      "c",
+      "d",
+      "b",
+      "a"
+     ],
+     null
+    ],
+    "output": [
+     "b",
+     "c",
+     "d",
+     "a"
+    ]
+   },
+   {
+    "input": [
+     [
+      "x",
+      "y"
+     ],
+     [],
+     [
+      "y",
+      "x"
+     ],
+     "x"
+    ],
+    "output": [
+     "y",
+     "x"
+    ]
+   },
+   {
+    "input": [
+     [],
+     [],
+     [],
+     null
+    ],
+    "output": []
+   },
+   {
+    "input": [
+     [
+      "outline",
+      "ch7",
+      "ch8"
+     ],
+     [
+      {
+       "id": "outline",
+       "updatedAt": "2026-08-17T10:00:00.000Z"
+      },
+      {
+       "id": "ch7",
+       "updatedAt": "2026-06-01T00:00:00.000Z"
+      },
+      {
+       "id": "ch8",
+       "updatedAt": "2026-08-16T00:00:00.000Z"
+      },
+      {
+       "id": "ch9",
+       "updatedAt": "2026-08-17T09:00:00.000Z"
+      }
+     ],
+     [
+      "outline",
+      "ch7",
+      "ch8",
+      "ch9"
+     ],
+     "ch9"
+    ],
+    "output": [
+     "ch7",
+     "ch8",
+     "outline"
+    ]
+   },
+   {
+    "input": [
+     [
+      "ch7",
+      "ch8",
+      "outline"
+     ],
+     [
+      {
+       "id": "outline",
+       "updatedAt": "2026-08-17T10:00:00.000Z"
+      },
+      {
+       "id": "ch7",
+       "updatedAt": "2026-06-01T00:00:00.000Z"
+      },
+      {
+       "id": "ch8",
+       "updatedAt": "2026-08-16T00:00:00.000Z"
+      },
+      {
+       "id": "ch9",
+       "updatedAt": "2026-08-17T09:00:00.000Z"
+      }
+     ],
+     [
+      "outline",
+      "ch7",
+      "ch8",
+      "ch9"
+     ],
+     "ch9"
+    ],
+    "output": [
+     "ch7",
+     "ch8",
+     "outline"
+    ]
+   },
+   {
+    "input": [
+     [
+      "ch7",
+      "ch8",
+      "outline"
+     ],
+     [
+      {
+       "id": "outline",
+       "updatedAt": "2026-08-17T10:00:00.000Z"
+      },
+      {
+       "id": "ch7",
+       "updatedAt": "2026-08-17T11:00:00.000Z"
+      },
+      {
+       "id": "ch8",
+       "updatedAt": "2026-08-16T00:00:00.000Z"
+      },
+      {
+       "id": "ch9",
+       "updatedAt": "2026-08-17T09:00:00.000Z"
+      }
+     ],
+     [
+      "outline",
+      "ch7",
+      "ch8",
+      "ch9"
+     ],
+     "ch8"
+    ],
+    "output": [
+     "ch8",
+     "outline",
+     "ch7"
+    ]
+   },
+   {
+    "input": [
+     [
+      "outline",
+      "ch1",
+      "ch3"
+     ],
+     [
+      {
+       "id": "outline",
+       "updatedAt": "2026-08-17T10:00:00.000Z"
+      },
+      {
+       "id": "ch1",
+       "updatedAt": "2026-06-01T00:00:00.000Z"
+      },
+      {
+       "id": "ch2",
+       "updatedAt": "2026-06-20T00:00:00.000Z"
+      },
+      {
+       "id": "ch3",
+       "updatedAt": "2026-08-16T00:00:00.000Z"
+      },
+      {
+       "id": "ch4",
+       "updatedAt": "2026-08-17T09:00:00.000Z"
+      }
+     ],
+     [
+      "outline",
+      "ch1",
+      "ch2",
+      "ch3",
+      "ch4"
+     ],
+     "ch4"
+    ],
+    "output": [
+     "ch1",
+     "ch3",
+     "outline"
+    ]
+   },
+   {
+    "input": [
+     [
+      "ch3",
+      "ch1",
+      "ch2"
+     ],
+     [
+      {
+       "id": "outline",
+       "updatedAt": "2026-08-17T10:00:00.000Z"
+      },
+      {
+       "id": "ch1",
+       "updatedAt": "2026-06-01T00:00:00.000Z"
+      },
+      {
+       "id": "ch2",
+       "updatedAt": "2026-06-20T00:00:00.000Z"
+      },
+      {
+       "id": "ch3",
+       "updatedAt": "2026-08-16T00:00:00.000Z"
+      },
+      {
+       "id": "ch4",
+       "updatedAt": "2026-08-17T09:00:00.000Z"
+      }
+     ],
+     [
+      "outline",
+      "ch1",
+      "ch2",
+      "ch3",
+      "ch4"
+     ],
+     "ch4"
+    ],
+    "output": [
+     "ch1",
+     "ch2",
+     "ch3"
+    ]
+   },
+   {
+    "input": [
+     [
+      "ch3",
+      "ch1"
+     ],
+     [
+      {
+       "id": "ch1",
+       "updatedAt": "2026-06-01T00:00:00.000Z"
+      },
+      {
+       "id": "ch3",
+       "updatedAt": "2026-06-01T00:00:00.000Z"
+      }
+     ],
+     [
+      "outline",
+      "ch1",
+      "ch2",
+      "ch3",
+      "ch4"
+     ],
+     "ch4"
+    ],
+    "output": [
+     "ch1",
+     "ch3"
+    ]
+   },
+   {
+    "input": [
+     [
+      "b",
+      "a"
+     ],
+     [
+      {
+       "id": "a"
+      },
+      {
+       "id": "b",
+       "updatedAt": "2026-08-17T00:00:00.000Z"
+      }
+     ],
+     [
+      "a",
+      "b"
+     ],
+     null
+    ],
+    "output": [
+     "a",
+     "b"
+    ]
+   }
+  ]
+ }
+}

@@ -19,12 +19,12 @@ export interface CanvasDocument {
   createdAt: string
   updatedAt: string
   /**
-   * LLM-generated short summary (~120 words + key entities) used for the
-   * always-on chapter index and context auto-selection. Navigation metadata,
-   * not a source of truth — may lag behind `content` (see summaryContentHash).
+   * @deprecated A chapter summary from before summaries were retired: nothing
+   * generates, reads, loads or sends one. Kept only so chapters cached in
+   * IndexedDB by older versions still type-check without a migration.
    */
   summary?: string
-  /** Hash of `content` at the time `summary` was generated. Mismatch = stale. */
+  /** @deprecated See `summary`. */
   summaryContentHash?: string
   /**
    * The writer pinned it: it rides along on every agent turn (docs/features/

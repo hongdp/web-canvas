@@ -2,7 +2,7 @@
  * Tests for the resumable (server-side) generation transport.
  *
  * The contract under test is docs/features/resumable_generation.md §3/§5: SSE
- * events map onto the existing StreamCallbacks, the persisted offset is what
+ * events map onto the existing StreamCallbacks, the rendered offset is what
  * makes a reconnect duplicate- and gap-free, a start failure is the call's
  * error (there is no in-browser transport), and stopping reaches the backend. fetch is mocked at
  * the boundary; nothing else is stubbed.
@@ -11,16 +11,12 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import {
   startRemoteGeneration,
   findJobsForBubbles,
-  readPersistedJob,
-  clearPersistedJob,
   RemoteStartError,
   streamReconnect
 } from '../remoteGeneration'
 import { streamLLM } from '../llm'
 import { useAppStore } from '../../store/useAppStore'
 import type { LLMMessage, StreamCallbacks, ThinkingBlock } from '../../types/llm'
-
-const STORAGE_KEY = 'web_canvas_active_generation'
 
 // ── Fetch boundary ───────────────────────────────────────────────────────────
 
@@ -94,7 +90,6 @@ beforeEach(() => {
   routes = []
   fetchMock.mockClear()
   vi.stubGlobal('fetch', fetchMock)
-  clearPersistedJob()
   useAppStore.setState({ user: { username: 'alice' }, csrfToken: 'csrf-123' })
 })
 
@@ -106,10 +101,10 @@ afterEach(() => {
 
 describe('startRemoteGeneration', () => {
 
-  // Regression: streamLLM wraps the caller's callbacks to add debug logging,
-  // and rebuilt the object field by field — so every OPTIONAL callback was
-  // silently dropped on the way to the transport. The backend streamed the
-  // model's thinking for minutes and the UI never saw a byte of it.
+  // Regression: streamLLM once rebuilt the caller's callbacks field by field,
+  // so every OPTIONAL callback was silently dropped on the way to the
+  // transport. The backend streamed the model's thinking for minutes and the
+  // UI never saw a byte of it.
   it('passes optional callbacks through streamLLM to the transport', async () => {
     routes = [
       url => url.endsWith('/api/generate') ? jsonResponse({ jobId: 'gen-opt' }) : undefined,
@@ -227,8 +222,6 @@ describe('startRemoteGeneration', () => {
     expect(thoughts).toEqual(['weighing options'])
     expect(rec.chunks).toEqual(['Answer'])
     expect(rec.done[0].text).toBe('Answer')
-    // Reasoning advanced no offset; the finished job is cleared as usual.
-    expect(readPersistedJob()).toBeNull()
   })
 
   // A stream that ends without a terminal event usually means the connection
@@ -350,8 +343,6 @@ describe('startRemoteGeneration', () => {
 
     expect(streamAttempts).toBe(2)
     expect(rec.errors).toEqual(['Generation stream disconnected before completion'])
-    // The record survives so a later page load can still pick the job up.
-    expect(readPersistedJob()?.jobId).toBe('gen-gone')
   })
 
   it('maps SSE events onto the callback contract in order', async () => {
@@ -375,6 +366,23 @@ describe('startRemoteGeneration', () => {
     expect(calls()[1]).toContain('from=0')
   })
 
+  it('puts an event back together when the network splits it across reads', async () => {
+    const [first, second] = sse([{ type: 'delta', text: 'Hello', offset: 5 }, { type: 'done', offset: 5 }])
+    routes = [
+      url => url.endsWith('/api/generate') ? jsonResponse({ jobId: 'gen-split' }) : undefined,
+      url => url.includes('/stream')
+        ? streamingResponse([first.slice(0, 20), first.slice(20) + second.slice(0, 9), second.slice(9)])
+        : undefined
+    ]
+    const { chunks, done, errors, callbacks } = recorder()
+
+    await startRemoteGeneration(messages, config, {}, callbacks)
+
+    expect(chunks).toEqual(['Hello'])
+    expect(done.map(d => d.text)).toEqual(['Hello'])
+    expect(errors).toEqual([])
+  })
+
   it('sends the CSRF header and the provider payload on start', async () => {
     routes = [
       url => url.endsWith('/api/generate') ? jsonResponse({ jobId: 'gen-2' }) : undefined,
@@ -391,7 +399,7 @@ describe('startRemoteGeneration', () => {
     expect(body.meta).toEqual({ kind: 'chat' })
   })
 
-  it('reports a mid-stream error event without clearing more than its own job', async () => {
+  it('reports a mid-stream error event after the text that preceded it', async () => {
     routes = [
       url => url.endsWith('/api/generate') ? jsonResponse({ jobId: 'gen-3' }) : undefined,
       () => streamingResponse(sse([
@@ -405,7 +413,6 @@ describe('startRemoteGeneration', () => {
 
     expect(chunks).toEqual(['partial'])
     expect(errors).toEqual(['provider exploded'])
-    expect(readPersistedJob()).toBeNull()
   })
 
   it('throws RemoteStartError when the job cannot be created', async () => {
@@ -414,48 +421,15 @@ describe('startRemoteGeneration', () => {
     await expect(
       startRemoteGeneration(messages, config, {}, recorder().callbacks)
     ).rejects.toBeInstanceOf(RemoteStartError)
-    expect(readPersistedJob()).toBeNull()
-  })
-})
-
-describe('persisted job record', () => {
-  it('advances the offset as chunks render and clears it on completion', async () => {
-    const seen: Array<number | null> = []
-    routes = [
-      url => url.endsWith('/api/generate') ? jsonResponse({ jobId: 'gen-4' }) : undefined,
-      () => streamingResponse(sse([
-        { type: 'delta', text: 'abc', offset: 3 },
-        { type: 'delta', text: 'de', offset: 5 },
-        { type: 'done', offset: 5 }
-      ]))
-    ]
-    const callbacks: StreamCallbacks = {
-      // Sampling inside onChunk proves the offset is persisted as the text is
-      // rendered, not only at the end.
-      onChunk: () => seen.push(readPersistedJob()?.offset ?? null),
-      onDone: () => {},
-      onError: () => {}
-    }
-
-    await startRemoteGeneration(messages, config, { assistantMessageId: 'a-4' }, callbacks)
-
-    // The first sample is taken before the first chunk's offset is written.
-    expect(seen).toEqual([0, 3])
-    expect(readPersistedJob()).toBeNull()
-  })
-
-  it('ignores a corrupt record instead of blocking generation', () => {
-    window.localStorage.setItem(STORAGE_KEY, '{not json')
-    expect(readPersistedJob()).toBeNull()
   })
 })
 
 describe('findJobsForBubbles', () => {
   const active = (jobs: unknown[]): Route => url => url.endsWith('/api/generate/active') ? jsonResponse(jobs) : undefined
 
-  it('finds the job behind a bubble with no local record at all', async () => {
-    // The turn was sent from another device (or another origin): localStorage
-    // here is empty, and the server is the only one who knows.
+  it('finds the job behind a bubble sent from elsewhere', async () => {
+    // The turn was sent from another device (or another origin): the server
+    // is the only one who knows.
     routes = [active([
       { jobId: 'gen-a', status: 'running', length: 0, createdAt: '2026-09-21T06:09:57Z',
         meta: { assistantMessageId: 'a-1', bookId: 'book-1', kind: 'chat' } }
@@ -465,7 +439,6 @@ describe('findJobsForBubbles', () => {
 
     expect(found.known).toBe(true)
     expect(found.known && found.jobs.get('a-1')?.jobId).toBe('gen-a')
-    expect(readPersistedJob()).toBeNull()   // looking is not adopting
   })
 
   it('takes the newest job when a retry re-issued the turn into the same bubble', async () => {
@@ -609,8 +582,8 @@ describe('reasoning artifacts over the backend transport', () => {
 
     await streamLLM(messages, { ...config, provider: 'anthropic' }, rec.callbacks)
 
-    // Through streamLLM's wrapper: an optional callback it rebuilt instead of
-    // spreading would silently drop these.
+    // Through streamLLM: an optional callback it failed to hand on would
+    // silently drop these.
     expect(rec.blocks).toEqual([THINKING, REDACTED])
     expect(rec.done[0].text).toBe('Reading.')
     // A tool_call without a signature keeps its exact old shape.

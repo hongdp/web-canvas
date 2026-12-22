@@ -1,4 +1,4 @@
-"""Port of src/utils/pendingChanges.ts — the review diff as the model reads it."""
+"""The review diff as the model reads it (Python-owned; formerly src/utils/pendingChanges.ts)."""
 import re
 from typing import Dict, List
 

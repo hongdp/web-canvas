@@ -1,5 +1,73 @@
 # Changelog
 
+## 1.5.0 — 2026-12-22
+
+The canvas now holds tables, Fireworks AI joins the providers, and an
+opt-in HTTP plugin protocol lets external sidecars manage local model
+lifecycles and runtime controls from Settings. Download
+`web_canvas-1.5.0.tar.gz` from the GitHub release (it needs Python only),
+or on Windows run `WebCanvas-Setup-1.5.0.exe`; see the README.
+
+### Tables
+
+- The TipTap editor now supports tables (`<table>`, `<tr>`, `<th>`, `<td>`)
+  with toolbar buttons to insert a table and add or delete rows, columns, and
+  the whole table in both light and dark themes.
+- The agent reads tables as numbered paragraphs in Markdown pipe-row syntax,
+  writes tables via `edit_paragraphs` or whole-chapter writes, and diffs
+  tables by row with per-row Accept and Reject controls.
+- Markdown/plain-text import and export handle tables cleanly, and pasted
+  layout tables from web pages are unwrapped into plain paragraphs.
+
+### Providers and plugins
+
+- **Fireworks AI**: added as a provider supporting both the serverless catalog
+  and on-demand account deployments; scaled-to-zero deployments automatically
+  wake and retry while reporting progress.
+- **HTTP model lifecycle and control plugins (Protocol v1)**: opt-in,
+  zero-subprocess bridge (`WEB_CANVAS_PLUGIN_URLS`, `WEB_CANVAS_PLUGIN_TOKEN`)
+  for loopback sidecars with declarative controls in Settings, busy-turn `409`
+  guards, on-demand auto-wake, and explicit provider/model switch lifecycle
+  hooks. Includes reference plugins `contrib/plugins/ollama_vram.py` and
+  `contrib/plugins/shell_models.py`.
+- **Local Ollama**: automatic context-window discovery and loopback vision
+  capability detection, plus per-request `reasoning_effort` support for
+  `muse-glimmer` on local endpoints.
+
+### Agent and context
+
+- Read caps scale with the model's context window (up to 150,000 characters
+  per call and 50,000 per chapter on 1M-window models); task-read and
+  vision-look sub-calls run at low effort.
+- Shrinking chapter rewrites are held as validated pending drafts so the model
+  confirms with `confirm=true` without re-sending the full chapter HTML.
+- Prompt-cache continuity and context budgeting improvements: `replace_selection`
+  stays in the tool list, inline images are stripped before estimating history
+  budget, model-edited active chapters are not redundantly re-sent, and
+  conversation compaction surfaces live progress.
+- Agent tool refinements: `copy_paragraphs` supports open ranges (`81-`,
+  `-15`), `delete_chapter` batches multi-chapter confirmations into one prompt,
+  `replace_text` quotes the nearest paragraph on mismatch, and `render_plan`
+  exposes item IDs.
+- Accounts named in `WEB_LAN_LINK_USERS` can open LAN links typed by the user
+  in current or earlier turns of a book (with optional `WEB_LAN_CREDENTIALS`),
+  while loopback, link-local, and model/page-originated LAN links remain
+  blocked.
+
+### Fixes and performance
+
+- Whole-project optimization pass: narrowed Zustand store subscriptions,
+  memoized panels and chat rows, split vendor chunks, coalesced book saves,
+  moved server-only text logic out of the browser bundle, and ensured test
+  isolation from the live database.
+- Animated GIFs and animated WebPs stay animated when imported or pasted (up to
+  a 32 MB raw fetch cap), `web_read` extracts same-origin post frames while
+  `web_search` reads the search page itself, and cut-off selection rewrites
+  are discarded instead of partially applied.
+- Chat scrolling stays unlocked while streaming, mobile pinch-zoom and input
+  focus auto-zoom are disabled, abandoned/orphaned paused runs finalize cleanly
+  on submit or chat clear, and selection requests queue while streaming.
+
 ## 1.4.0 — 2026-11-02
 
 Pictures in a pasted web fragment are now brought into the chapter instead of

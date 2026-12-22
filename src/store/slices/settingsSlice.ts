@@ -44,7 +44,7 @@ export interface SettingsSlice {
    * Context window per model id, as reported by the endpoint itself
    * (llama.cpp states `n_ctx` on /v1/models). Only the server knows what it
    * was started with — this endpoint went from 32K to 262144 in one day — so
-   * a reported value always beats the table in utils/contextWindow.ts.
+   * a reported value always beats the server's table (wc_text/context_window.py).
    */
   discoveredContextWindows: Record<string, number>
   setDiscoveredContextWindows: (windows: Record<string, number>) => void

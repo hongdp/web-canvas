@@ -119,7 +119,8 @@
        "args": {
         "html": "sel"
        },
-       "source": "markup"
+       "source": "markup",
+       "unclosed": false
       },
       {
        "id": "markup_3_1",

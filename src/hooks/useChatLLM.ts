@@ -8,17 +8,17 @@ import { getTimestampId, isBlankContent } from '../utils/text'
 import { stripDiffMarkup } from '../utils/diff'
 import { hashContent } from '../utils/contextLedger'
 import { defaultPolishModel } from '../utils/runDefaults'
-import type { HistorySourceMessage } from './chat/types'
+import { buildRunRequest, type RunTurn } from './chat/runRequest'
 import { ASSISTANT_PLACEHOLDER, INTERRUPTED_NOTICE, isUnfinishedBubble, REASONING_TAIL_CHARS, REASONING_PAINT_MS, relocateResumedSelection } from './chat/streamHandlers'
-import { replaceSelectionWithHtml } from './chat/selectionReplace'
-import { startServerRun, listServerRuns, getServerRun, serverRunAction, answerServerRun, steerServerRun, reportRunView, type ServerRunEvent, type ServerRunSummary, type ServerRunAction } from '../services/serverRuns'
+import { replaceSelectionWithHtml, SILENT_PREVIEW_META } from './chat/selectionReplace'
+import { ApiError, startServerRun, listServerRuns, getServerRun, serverRunAction, answerServerRun, steerServerRun, reportRunView, type ServerRunEvent, type ServerRunSummary, type ServerRunAction } from '../services/serverRuns'
 import { onRunCatchUp, onRunEvent } from '../store/runEvents'
 import { resyncBook } from '../store/bookEvents'
 import { CLIENT_ID, needsTextSync } from '../store/documentSync'
-import { clearPendingSave } from '../store/syncRuntime'
+import { clearPendingSave, trackSaveFlush, waitForSaveFlush } from '../store/syncRuntime'
 import { mergeVersions } from '../store/versionMerge'
-import { applyRunEvent, ensureRunMessages, bubbleStillWaiting, type RunLive, runUsageDelta, type RunUsage } from './chat/serverRunEvents'
-import type { ChapterDeletionConfirm } from '../types/chat'
+import { applyRunEvent, ensureRunMessages, bubbleStillWaiting, type RunLive, runUsageDelta, type RunUsage, turnSpentSelection } from './chat/serverRunEvents'
+import { deletionTargets, type ChapterDeletionConfirm } from '../types/chat'
 import { currentTranslation } from '../i18n'
 
 /**
@@ -91,9 +91,14 @@ async function retireOrphanedBubbles(): Promise<void> {
   latest.setMessages(latest.messages.map(m => orphaned.has(m.id) ? { ...m, content: INTERRUPTED_NOTICE } : m))
 }
 
+/** Selection text only when it belongs to the chapter currently open (or was seeded without an owner). */
+function selectionForActiveChapter(s: { selectedText: string; selectedDocumentId: string | null; activeDocumentId: string }): string {
+  if (!s.selectedText) return ''
+  return s.selectedDocumentId === null || s.selectedDocumentId === s.activeDocumentId ? s.selectedText : ''
+}
+
 interface UseChatLLMProps {
   activeEditor: Editor | null
-  selectedText: string
   uploadedImages: string[]
   setUploadedImages: (images: string[]) => void
   layoutMode: string
@@ -111,13 +116,14 @@ interface RenderedRun {
   original: string
   /** Only the sending tab follows the run's `open` events and reports its view; other tabs watch. */
   sendingTab: boolean
-  /** The turn rewrote a selection: once it ends, that selection is spent. */
-  hadSelection: boolean
+  /** The text the turn was sent with selected ('' for none): what a selection preview relocates. */
+  selectedText: string
+  /** Stop kept a half-streamed selection rewrite as the chapter's text: the selection is spent. */
+  keptSelectionDraft?: boolean
 }
 
 export function useChatLLM({
   activeEditor,
-  selectedText,
   uploadedImages,
   setUploadedImages,
   layoutMode,
@@ -131,7 +137,6 @@ export function useChatLLM({
   const [editingMessageText, setEditingMessageText] = useState('')
 
   const chatInputRef = useRef<HTMLDivElement>(null)
-  const chatEndRef = useRef<HTMLDivElement>(null)
 
   /**
    * The editor as it is NOW, not as it was when a callback was built: a run
@@ -153,8 +158,10 @@ export function useChatLLM({
     selectionRange: selectionRangeRef,
     selectionEnd: selectionEndRef
   }).current
-  /** True once a selection preview has written into the editor this run. */
+  /** True while a selection preview's text is on screen (cleared when the preview settles). */
   const selectionPreviewedRef = useRef(false)
+  /** The editor instance the range above was located in: offsets mean nothing in another one. */
+  const selectionEditorRef = useRef<Editor | null>(null)
 
   // Reasoning display: a tail (thinking can run to thousands of chars),
   // painted at most a few times a second (it arrives token by token).
@@ -199,7 +206,7 @@ export function useChatLLM({
     serverUsageRef.current.set(runId, counted.total)
     const s = useAppStore.getState()
     s.addSessionTokens(counted.delta.promptTokens, counted.delta.completionTokens, counted.delta.cachedPromptTokens)
-    s.setLastTurnCache({ provider: s.activeProvider, promptTokens: counted.delta.promptTokens, cachedTokens: counted.delta.cachedPromptTokens, firstTokenMs: null })
+    s.setLastTurnCache({ promptTokens: counted.delta.promptTokens, cachedTokens: counted.delta.cachedPromptTokens })
   }, [])
 
   /**
@@ -237,11 +244,39 @@ export function useChatLLM({
     previewBaseRef.current = null
     const onScreen = previewOnScreen()
     previewDocIdRef.current = null
+    // A selection preview's range pointed into the text being replaced now:
+    // a later rewrite of the same selection relocates it in the settled text.
+    if (selectionPreviewedRef.current) {
+      selectionPreviewedRef.current = false
+      selectionRangeRef.current = null
+      selectionEndRef.current = null
+      pendingSelectionTextRef.current = serverRunRef.current?.selectedText || null
+    }
     publishEditLock()
     if (!onScreen) return
     const editor = activeEditorRef.current
     if (editor && editor.getHTML() !== html) {
-      editor.chain().setMeta('addToHistory', false).setContent(html, { emitUpdate: false }).run()
+      /*
+       * Problem: a settle tagged silent always kept the store's selectedText,
+       *   also when it held a selection the USER made inside the previewed
+       *   (read-only) chapter during the run: the settle collapsed that
+       *   selection on screen, the store kept text the chapter no longer had,
+       *   and the next ordinary message was sent as a selection turn.
+       * Root Cause: the silent flag tells the selection publisher the
+       *   collapse is the run's doing — true only while the store still holds
+       *   the selection the turn was sent with.
+       * Fix: tag the settle silent only while the store's selectedText is the
+       *   turn's own selection (kept, so the same message can be sent again);
+       *   otherwise the collapse publishes '' as any other one does, and the
+       *   publisher's last published value stays in step with the store
+       *   (components/selectionPublisher.ts).
+       */
+      const st = useAppStore.getState()
+      const keepTurnSelection = st.selectedText === (serverRunRef.current?.selectedText ?? '') &&
+        (st.selectedDocumentId === null || st.selectedDocumentId === (serverRunRef.current?.startId ?? null))
+      let chain = editor.chain().setMeta('addToHistory', false)
+      if (keepTurnSelection) chain = chain.setMeta(SILENT_PREVIEW_META, true)
+      chain.setContent(html, { emitUpdate: false }).run()
     }
   }, [previewOnScreen, publishEditLock])
 
@@ -329,17 +364,60 @@ export function useChatLLM({
     // preview writes real transactions, so once the user has moved to
     // another chapter it would rewrite that chapter at the same offsets.
     if (useAppStore.getState().activeDocumentId !== run.startId) return
+    /*
+     * Problem: switching to another chapter and back mid-turn mounts a new
+     *   editor on the stored text, but the next preview reused the range (and
+     *   the previous preview's end) found in the old one: it replaced from
+     *   the selection to where the old preview had ended, eating the text
+     *   after the selection — and Stop then saved that text to the chapter.
+     * Root Cause: the range refs were offsets into one editor instance and
+     *   were never invalidated when the editor changed.
+     * Fix: the range belongs to the editor it was located in. In another
+     *   instance the selected text is located again in what that editor
+     *   shows; a text that is not there makes the preview a no-op.
+     */
+    if (selectionEditorRef.current !== editor) {
+      selectionEditorRef.current = editor
+      selectionRangeRef.current = null
+      selectionEndRef.current = null
+      selectionPreviewedRef.current = false
+      pendingSelectionTextRef.current = run.selectedText || null
+    }
     relocateResumedSelection(editor, selectionRefs)
     if (!selectionRangeRef.current) return
     const { from } = selectionRangeRef.current
     const currentEnd = selectionEndRef.current ?? selectionRangeRef.current.to
+    /*
+     * Problem: a selection rewrite whose write the server refused (a reply
+     *   cut off mid-rewrite, the selection gone) left its half-streamed
+     *   preview in the editor while the store kept the chapter as it was:
+     *   the screen showed text that existed nowhere, and the next keystroke
+     *   would have saved it. Stop likewise left the half rewrite on screen
+     *   without writing it to the store, while the bubble said it was kept.
+     * Root Cause: only a whole-chapter preview registered itself as "a
+     *   preview is on screen" (canvasPreviewActiveRef), so every settle — the
+     *   step's, the finish's — skipped a selection preview, and Stop's
+     *   keepCanvasPreview found nothing to keep. A refused write changes no
+     *   stored text, so Editor.tsx's content sync had nothing to replace it with.
+     * Fix: a selection preview registers like a chapter preview, based on the
+     *   stored text of the chapter it paints. Settling puts the stored text
+     *   back (the server's rewrite, once committed, or the untouched chapter),
+     *   and Stop keeps the half rewrite as one undo step written to the store.
+     */
+    const base = storedOpen()
     // Null when the document has moved on since the selection was taken.
     const end = replaceSelectionWithHtml(editor, from, currentEnd, html, { silent: true })
     if (end === null) return
     selectionEndRef.current = end
     selectionPreviewedRef.current = true
+    if (!canvasPreviewActiveRef.current || previewDocIdRef.current !== run.startId) {
+      previewBaseRef.current = base
+      previewDocIdRef.current = run.startId
+      canvasPreviewActiveRef.current = true
+      publishEditLock()
+    }
     setSaveStatus('unsaved')
-  }, [selectionRefs, setSaveStatus])
+  }, [selectionRefs, setSaveStatus, publishEditLock])
 
   /** This tab renders `run` from now on: the editor side of its events, the streaming flag, the lock. */
   const attachServerRun = useCallback((run: ServerRunSummary) => {
@@ -349,12 +427,13 @@ export function useChatLLM({
     selectionRangeRef.current = null
     selectionEndRef.current = null
     selectionPreviewedRef.current = false
+    selectionEditorRef.current = null
     serverRunRef.current = {
       id: run.id,
       startId,
       original: s.documents.find(d => d.id === startId)?.content ?? '',
       sendingTab: run.clientId === CLIENT_ID,
-      hadSelection: !!run.selectedText
+      selectedText: run.selectedText ?? ''
     }
     if (run.status === 'running') {
       s.setStreaming(true)
@@ -364,52 +443,21 @@ export function useChatLLM({
   }, [publishEditLock])
 
   /** Post the turn to the server. The bubble then follows the run's events. */
-  const startServerTurn = useCallback(async (opts: {
-    promptText: string
-    images?: string[]
-    historySource: HistorySourceMessage[]
-    userMsgId: string
-    assistantMsgId: string
-    polish?: { documentId: string; language: 'zh' | 'en' }
-  }) => {
+  const startServerTurn = useCallback(async (opts: RunTurn) => {
     const s = useAppStore.getState()
-    const cfg = s.providerConfigs[s.activeProvider]
-    const preset = s.customSystemPrompts.find(p => p.id === s.activeSystemPromptId)
+    const turnSelection = selectionForActiveChapter(s)
     try {
       if (!s.user || !s.activeBookId) throw new Error(currentTranslation().agent.signInToChat)
       // The server builds the request from the stored book, and the save
       // behind an edit is debounced: an edit typed in the seconds before
       // the send would be missing from the prompt, and the run's write on
       // the stale chapter would then race this tab's save for the revision.
+      await waitForSaveFlush()
       if (s.documents.some(d => d.contentLoaded !== false && needsTextSync(d))) {
         clearPendingSave()
         await s.syncToServer()
       }
-      const { run, position } = await startServerRun(s.activeBookId, {
-        prompt: opts.promptText,
-        images: opts.images,
-        provider: s.activeProvider,
-        config: {
-          apiKey: cfg.apiKey, model: cfg.model, baseUrl: cfg.baseUrl, maxOutputTokens: cfg.maxOutputTokens,
-          geminiSafetySettings: cfg.geminiSafetySettings, reasoningEffort: cfg.reasoningEffort, documentProtocol: cfg.documentProtocol,
-          agentTools: cfg.agentTools, agentMaxSteps: cfg.agentMaxSteps, continueAfterWrites: cfg.continueAfterWrites,
-          polishModel: cfg.polishModel, runTokenBudget: cfg.runTokenBudget, longReasoningReminderTokens: cfg.longReasoningReminderTokens,
-          webAccess: cfg.webAccess
-        },
-        activeDocumentId: opts.polish?.documentId ?? s.activeDocumentId,
-        selectedText: opts.polish ? undefined : selectedText || undefined,
-        history: opts.historySource.filter(m => m.id !== 'welcome').map(m => ({
-          id: m.id, role: m.role, content: m.content, images: m.images, agent: m.agent, reasoningItems: m.reasoningItems
-        })),
-        userMessageId: opts.userMsgId,
-        assistantMessageId: opts.assistantMsgId,
-        customInstructions: preset?.content,
-        polishPrompt: s.polishPrompt,
-        contextWindowTokens: s.discoveredContextWindows[cfg.model],
-        clientId: CLIENT_ID,
-        reviewEdits: s.reviewEdits,
-        ...(opts.polish ? { polish: opts.polish } : {})
-      })
+      const { run, position } = await startServerRun(s.activeBookId, buildRunRequest(s, opts, turnSelection))
       const latest = useAppStore.getState()
       latest.setMessages(applyRunEvent(latest.messages, { type: 'run', kind: run.status === 'queued' ? 'queued' : 'started', runId: run.id, run, position }, serverLiveRef.current))
       // The run's first events may have arrived before this response.
@@ -422,7 +470,7 @@ export function useChatLLM({
       if (!serverRunRef.current) latest.setStreaming(false)
       latest.setMessages(latest.messages.map(m => m.id === opts.assistantMsgId ? { ...m, content: `⚠️ ${message}` } : m))
     }
-  }, [selectedText, attachServerRun, forceSave])
+  }, [attachServerRun, forceSave])
 
   /** Settle the preview once the run's write has reached the store (the document event's refetch). */
   const settleServerPreviewSoon = useCallback(() => {
@@ -473,7 +521,10 @@ export function useChatLLM({
           s.setStreamingReasoning('')
         }
         if (event.kind === 'corrective' && mine) settleCanvasPreview(storedOpen())
-        s.setMessages(applyRunEvent(s.messages, event, serverLiveRef.current))
+        // The reducer hands back the same array when the bubble shows nothing
+        // new (a delta inside a document block): no store write then.
+        const next = applyRunEvent(s.messages, event, serverLiveRef.current)
+        if (next !== s.messages) s.setMessages(next)
         return
       }
       case 'preview': {
@@ -525,14 +576,30 @@ export function useChatLLM({
           serverLockRef.current = []
           startLockRef.current = null
           // Problem: the selection a finished turn rewrote stayed in the store, and the next message sent it
-          //   again — text the chapter no longer had, so that turn's selection rewrite went nowhere (2026-10-25).
-          // Fix: a turn that rewrote a selection spends it; the next one starts with none unless the user selects again.
-          if (event.kind === 'finished' && current?.hadSelection && current.sendingTab) s.setSelectedText('')
+          //   again — text the chapter no longer had, so that turn's selection rewrite went nowhere.
+          // Fix: a turn that rewrote a selection spends it; the next one starts with none unless the user selects
+          //   again. A turn that did not rewrite it (an error, a Stop before the rewrite, no selection write)
+          //   leaves it selected, so the same message can be sent again (turnSpentSelection).
+          /*
+           * Problem: a finishing run cleared whatever was in `selectedText`,
+           *   including a new selection the user had just made in another
+           *   chapter (or on a different passage) while the run was finishing.
+           * Fix: clear the store's selection only while it still matches the
+           *   selection this run was sent with (same text and chapter).
+           */
+          if (event.kind === 'finished' && current?.selectedText && current.sendingTab &&
+            (current.keptSelectionDraft || turnSpentSelection(event.result?.record, current.startId)) &&
+            s.selectedText === current.selectedText &&
+            (s.selectedDocumentId === null || s.selectedDocumentId === current.startId)) s.setSelectedText('')
           serverRunRef.current = null
           reasoningTailRef.current = ''
           s.setStreamingReasoning('')
         }
-        s.setStreaming(false)
+        // Problem: Stop or Remove on a queued or paused turn ends THAT run, and its `finished` event cleared
+        //   the streaming flag — and with it the chapter locks — of the run still being rendered here: no
+        //   Stop button, typing allowed into the chapter the preview paints, messages no longer steering.
+        // Fix: the flag follows the run this tab renders; another run's end leaves it alone.
+        if (!serverRunRef.current) s.setStreaming(false)
         const latest = useAppStore.getState()
         latest.setMessages(applyRunEvent(latest.messages, event, serverLiveRef.current))
         // Versions the run took before changing a chapter (metadata; the text loads on demand).
@@ -651,17 +718,20 @@ export function useChatLLM({
    * the question was about; true when it is gone and the answer may be sent.
    */
   const confirmChapterDeletion = useCallback(async (confirm: ChapterDeletionConfirm): Promise<boolean> => {
-    let s = useAppStore.getState()
-    if (!s.documents.some(d => d.id === confirm.documentId)) return true
-    await s.ensureDocumentContents([confirm.documentId])
-    s = useAppStore.getState()
-    const doc = s.documents.find(d => d.id === confirm.documentId)
-    if (!doc) return true
-    if (doc.contentLoaded === false || hashContent(doc.content) !== confirm.contentHash || s.documents.length <= 1) {
+    // Every chapter the question named (one Delete for all), each only while it still has the text asked about.
+    const targets = deletionTargets(confirm).filter(t => useAppStore.getState().documents.some(d => d.id === t.documentId))
+    if (!targets.length) return true
+    await useAppStore.getState().ensureDocumentContents(targets.map(t => t.documentId))
+    const s = useAppStore.getState()
+    const changed = targets.some(t => {
+      const doc = s.documents.find(d => d.id === t.documentId)
+      return !doc || doc.contentLoaded === false || hashContent(doc.content) !== t.contentHash
+    })
+    if (changed || s.documents.length <= targets.length) {
       setErrorMsg(currentTranslation().agent.deleteChanged)
       return false
     }
-    s.deleteDocument(confirm.documentId)
+    targets.forEach(t => useAppStore.getState().deleteDocument(t.documentId))
     return true
   }, [])
 
@@ -681,7 +751,7 @@ export function useChatLLM({
    * the run took it (the message is then in the chat as the user's); false
    * when nothing runs here or the server refused (the caller queues it as a turn).
    */
-  const steerRunningTurn = useCallback(async (promptText: string): Promise<boolean> => {
+  const steerRunningTurn = useCallback(async (promptText: string, fromChoice = false): Promise<boolean> => {
     const s = useAppStore.getState()
     const server = serverRunRef.current
     if (!server || !s.activeBookId) return false
@@ -690,10 +760,10 @@ export function useChatLLM({
       provider: s.activeProvider, model: s.providerConfigs[s.activeProvider].model
     }
     try {
-      await steerServerRun(s.activeBookId, server.id, promptText, userMsg.id)
+      await steerServerRun(s.activeBookId, server.id, promptText, userMsg.id, fetch, fromChoice)
     } catch (e) {
       // Not running any more (finished, paused, stopped): the caller sends it as a turn.
-      if (!(e instanceof Error && e.message.includes('(409)'))) setErrorMsg(e instanceof Error ? e.message : String(e))
+      if (!(e instanceof ApiError && e.status === 409)) setErrorMsg(e instanceof Error ? e.message : String(e))
       return false
     }
     useAppStore.getState().addMessage(userMsg)
@@ -701,7 +771,8 @@ export function useChatLLM({
     return true
   }, [forceSave])
 
-  const handleSendMessage = useCallback(async (e?: React.FormEvent, customPrompt?: string) => {
+  /** `fromChoice`: the prompt is a clicked ask_user choice (the model's text, not the user's). */
+  const handleSendMessage = useCallback(async (e?: React.FormEvent, customPrompt?: string, fromChoice = false, fromQuickAction = false) => {
     e?.preventDefault()
 
     const s = useAppStore.getState()
@@ -717,7 +788,22 @@ export function useChatLLM({
     // A message while a turn runs steers it: the run takes it as its next
     // user message, and the chat shows it with no bubble of its own. Text
     // only — a message with images is sent as a turn, which queues.
-    if (s.isStreaming && uploadedImages.length === 0 && await steerRunningTurn(promptText)) {
+    /*
+     * Problem: `/steer` carries plain text only — no `selectedText` or
+     *   `activeDocumentId`. Selecting text in another chapter (or a new
+     *   passage) and clicking a quick action or sending while a turn runs
+     *   steered the running turn without the selection or chapter, so the
+     *   model reported that no new selection was sent.
+     * Fix: editor quick actions and messages carrying a selection distinct
+     *   from the running turn's (different chapter or different text) queue
+     *   as their own turn instead of steering.
+     */
+    const turnSelection = selectionForActiveChapter(s)
+    const running = serverRunRef.current
+    const carriesNewSelection = fromQuickAction || (
+      !!turnSelection && (!running || s.activeDocumentId !== running.startId || turnSelection !== running.selectedText)
+    )
+    if (s.isStreaming && uploadedImages.length === 0 && !carriesNewSelection && await steerRunningTurn(promptText, fromChoice)) {
       clearInput()
       return
     }
@@ -750,7 +836,7 @@ export function useChatLLM({
       model: s.providerConfigs[s.activeProvider].model
     })
     // History = the conversation BEFORE this turn (s was captured pre-add).
-    await startServerTurn({ promptText, images, historySource: s.messages, userMsgId: userMsg.id, assistantMsgId })
+    await startServerTurn({ promptText, images, historySource: s.messages, userMsgId: userMsg.id, assistantMsgId, fromChoice })
   }, [chatInput, uploadedImages, layoutMode, setIsChatExpanded, setUploadedImages, startServerTurn, steerRunningTurn])
 
   const handleResubmitMessage = useCallback(async (msgId: string, newContent: string) => {
@@ -779,6 +865,10 @@ export function useChatLLM({
       model: s.providerConfigs[s.activeProvider].model
     }])
     const editedMsg = truncatedMessages[truncatedMessages.length - 1]
+    if (s.user) {
+      clearPendingSave()
+      await trackSaveFlush(useAppStore.getState().syncToServer())
+    }
     // History = everything before the edited (resubmitted) message.
     await startServerTurn({ promptText: trimmed, images: editedMsg?.images, historySource: truncatedMessages.slice(0, -1), userMsgId: editedMsg.id, assistantMsgId })
   }, [layoutMode, setIsChatExpanded, startServerTurn])
@@ -837,7 +927,19 @@ export function useChatLLM({
       s.setStreaming(false)
       return
     }
+    /*
+     * Problem: Stop spent the selection when the draft it kept was another
+     *   chapter's preview — the selected text was still in its chapter.
+     * Root Cause: the selection-preview flag is not cleared when the preview
+     *   moves on to another chapter (previewDocument restarts it there).
+     * Fix: the kept draft is a selection rewrite only while the preview is
+     *   still on the chapter the selection belongs to; read before
+     *   keepCanvasPreview clears which chapter that is.
+     */
+    const selectionOnScreen = selectionPreviewedRef.current && previewDocIdRef.current === server.startId
     const draft = keepCanvasPreview(previewBaseRef.current ?? server.original)
+    // The half rewrite of the selection is the chapter's text now: the selected text is gone from it.
+    if (draft !== null && selectionOnScreen) server.keptSelectionDraft = true
     if (draft !== null) {
       // The kept draft is the chapter's text now: its leading heading names it (utils/titleSync).
       const open = s.documents.find(d => d.id === s.activeDocumentId)
@@ -845,7 +947,7 @@ export function useChatLLM({
       s.updateActiveDocument(title === null ? { content: draft } : { content: draft, title })
     }
     const live = serverLiveRef.current.get(server.id)
-    if (live) live.keptDraft = draft !== null || selectionPreviewedRef.current
+    if (live) live.keptDraft = draft !== null
     if (s.activeBookId) void serverRunAction(s.activeBookId, server.id, 'stop').catch(e => setErrorMsg(e instanceof Error ? e.message : String(e)))
     s.setStreaming(false)
   }, [keepCanvasPreview])
@@ -854,7 +956,6 @@ export function useChatLLM({
     chatInput,
     setChatInput,
     chatInputRef,
-    chatEndRef,
     errorMsg,
     setErrorMsg,
     editingMessageId,

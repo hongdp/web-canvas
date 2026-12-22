@@ -1,4 +1,5 @@
-import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
+import type { Node as ProseMirrorNode, Schema } from '@tiptap/pm/model'
+import type { Transaction } from '@tiptap/pm/state'
 
 export type DiffAction = 'accept' | 'reject'
 
@@ -7,8 +8,11 @@ export type DiffMarkName = 'diffAddition' | 'diffDeletion'
 export interface DiffRange {
   from: number
   to: number
-  /** `delete` removes the range outright; `unmark` keeps the text and strips `mark`. */
-  op: 'delete' | 'unmark'
+  /**
+   * `delete` removes the range outright; `unmark` keeps the text and strips
+   * `mark`; `unrow` keeps the table row at `from` and clears its row marker.
+   */
+  op: 'delete' | 'unmark' | 'unrow'
   mark: DiffMarkName
 }
 
@@ -87,6 +91,62 @@ function isBlockEntirelyMarked(
   return sawMarked && onlyMarked
 }
 
+const isTableCell = (node: ProseMirrorNode) => {
+  const role = node.type.spec.tableRole
+  return role === 'cell' || role === 'header_cell'
+}
+
+/**
+ * Problem: a token diff dropped a removed table row's tags, so its text
+ *   landed outside the table, and rejecting an added row left its cells
+ *   behind, emptied (docs/features/tables.md).
+ * Fix: diffHtml marks a row it adds or removes (`data-diff-row`, with the
+ *   change's `data-diff-id`). The action removes the rows it discards whole —
+ *   the table too, once none of its rows is left — and clears the marker on
+ *   the rows it keeps.
+ */
+function rowRanges(doc: ProseMirrorNode, action: DiffAction, diffId?: string): DiffRange[] {
+  const discarded = action === 'accept' ? 'delete' : 'insert'
+  const mark = deletedMarkFor(action)
+  const out: DiffRange[] = []
+  doc.descendants((node, pos) => {
+    if (node.type.spec.tableRole !== 'table') return !node.isTextblock
+    const gone: DiffRange[] = []
+    const kept: DiffRange[] = []
+    node.forEach((row, offset) => {
+      const op = row.attrs['data-diff-row']
+      if (!op || (diffId !== undefined && row.attrs['data-diff-id'] !== diffId)) return
+      const from = pos + 1 + offset
+      if (op === discarded) gone.push({ from, to: from + row.nodeSize, op: 'delete', mark })
+      else kept.push({ from, to: from, op: 'unrow', mark })
+    })
+    if (gone.length && gone.length === node.childCount) {
+      // The whole table goes, and a wrapper it alone filled with it.
+      const range = removableBlockRange(doc, pos, node) ?? { from: pos, to: pos + node.nodeSize }
+      out.push({ ...range, op: 'delete', mark })
+    } else {
+      out.push(...gone, ...kept)
+    }
+    return false
+  })
+  return out
+}
+
+/** Apply ranges from collectDiffRanges to a transaction, in the order given. */
+export function applyDiffRanges(tr: Transaction, schema: Schema, ranges: DiffRange[]): Transaction {
+  for (const range of ranges) {
+    if (range.op === 'delete') {
+      tr.delete(range.from, range.to)
+    } else if (range.op === 'unrow') {
+      const row = tr.doc.nodeAt(range.from)
+      if (row) tr.setNodeMarkup(range.from, undefined, { ...row.attrs, 'data-diff-row': null, 'data-diff-id': null })
+    } else {
+      tr.removeMark(range.from, range.to, schema.marks[range.mark])
+    }
+  }
+  return tr
+}
+
 /**
  * Range to cut so that `block` (at `pos`) disappears without leaving an empty
  * ancestor behind. Returns null when the cut would empty the document itself —
@@ -102,6 +162,9 @@ function removableBlockRange(
   let to = pos + block.nodeSize
 
   for (let depth = $pos.depth; depth >= 0; depth--) {
+    // A table cell is never removed (its row would lose a column): its last
+    // block is cleared instead. Rows go as rows (collectDiffRanges).
+    if (isTableCell($pos.node(depth))) return $pos.node(depth).childCount === 1 ? null : { from, to }
     if ($pos.node(depth).childCount !== 1) break
     if (depth === 0) return null
     from = $pos.before(depth)
@@ -124,9 +187,13 @@ export function collectDiffRanges(
   diffId?: string
 ): DiffRange[] {
   const deletedMark = deletedMarkFor(action)
-  const blockRanges: DiffRange[] = []
+  const tableRanges = rowRanges(doc, action, diffId)
+  const removed = tableRanges.filter(range => range.op === 'delete')
+  const blockRanges: DiffRange[] = [...removed]
+  const inRemoved = (pos: number) => removed.some(range => pos >= range.from && pos < range.to)
 
   doc.descendants((node, pos) => {
+    if (inRemoved(pos)) return false
     if (!node.isTextblock) return true
     if (!isBlockEntirelyMarked(node, deletedMark, diffId)) return false
     const range = removableBlockRange(doc, pos, node)
@@ -158,7 +225,10 @@ export function collectDiffRanges(
     return false
   })
 
-  return [...blockRanges, ...textRanges].sort((a, b) => b.from - a.from)
+  const unrows = tableRanges.filter(range => range.op === 'unrow')
+  // Last position first; at one position the row's marker goes after the
+  // text inside it changed (a stable sort keeps unrow after any range there).
+  return [...blockRanges, ...textRanges, ...unrows].sort((a, b) => b.from - a.from)
 }
 
 /**
@@ -169,6 +239,13 @@ export function collectDiffRanges(
 export function resolveDiffMarkupInHtml(html: string, action: DiffAction): string {
   const removedTag = action === 'reject' ? 'ins' : 'del'
   const keptTag = action === 'reject' ? 'del' : 'ins'
+  // Table rows go as rows (rowRanges): the discarded ones whole, the kept
+  // ones unmarked, and a table left without rows with them.
+  const discardedRow = action === 'reject' ? 'insert' : 'delete'
+  html = html
+    .replace(new RegExp(`<tr\\b[^>]*\\bdata-diff-row="${discardedRow}"[^>]*>[\\s\\S]*?<\\/tr\\s*>`, 'gi'), '')
+    .replace(/<tr\b[^>]*\bdata-diff-row="[^"]*"[^>]*>/gi, open => open.replace(/\s+data-diff-(?:row|id)="[^"]*"/gi, ''))
+    .replace(/<table\b[^>]*>\s*(?:<tbody\b[^>]*>\s*<\/tbody>\s*)?<\/table\s*>/gi, '')
   // The element body is tempered rather than lazy (`[\s\S]*?`): a lazy body
   // BACKTRACKS across `</ins>` to satisfy the trailing `</p>`, so
   // `<p><ins>X </ins>A<ins> Y</ins></p>` — the shape `diffHtml` emits for a

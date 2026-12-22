@@ -189,6 +189,39 @@ export const PROVIDERS: Record<LLMProvider, ProviderSpec> = {
     keyPlaceholder: 'Enter Moonshot API Key (sk-...)...',
     baseUrlPlaceholder: 'e.g. https://api.moonshot.ai/v1 (or https://api.moonshot.cn/v1)',
     help: { intro: 'To get a Kimi API key, visit the', link: { href: 'https://platform.kimi.ai/', label: 'Kimi Open Platform' }, extra: 'A China account uses https://api.moonshot.cn/v1.' }
+  },
+  // Fireworks AI, on Chat Completions at /inference/v1: the serverless catalog
+  // (per token) and the account's own on-demand deployments (per GPU-second,
+  // e.g. an uploaded open-weight model) behind one key. Model ids are full
+  // resource names; the backend lists both kinds with their stated windows.
+  fireworks: {
+    id: 'fireworks',
+    label: 'Fireworks AI',
+    shortLabel: 'Fireworks',
+    defaults: {
+      apiKey: env.VITE_FIREWORKS_API_KEY || '',
+      model: env.VITE_FIREWORKS_MODEL || 'accounts/fireworks/models/kimi-k3',
+      baseUrl: env.VITE_FIREWORKS_BASE_URL || 'https://api.fireworks.ai/inference/v1',
+      maxOutputTokens: 32768
+    },
+    // The serverless catalog, 2026-12-01; a live listing replaces it.
+    fallbackModels: [
+      'accounts/fireworks/models/kimi-k3',
+      'accounts/fireworks/models/glm-5p3',
+      'accounts/fireworks/models/glm-5p3-flash',
+      'accounts/fireworks/models/deepseek-v4p1-flash',
+      'accounts/fireworks/models/qwen3p8-2p4t-a95b',
+      'accounts/fireworks/models/minimax-m3'
+    ],
+    recommendedModel: 'accounts/fireworks/models/kimi-k3',
+    discovery: { kind: 'official', hosts: /^https:\/\/api\.fireworks\.ai\// },
+    keyPlaceholder: 'Enter Fireworks API Key (fw_...)...',
+    baseUrlPlaceholder: 'e.g. https://api.fireworks.ai/inference/v1',
+    help: {
+      intro: 'To get a Fireworks API key, visit the',
+      link: { href: 'https://app.fireworks.ai/settings/users/api-keys', label: 'Fireworks console' },
+      extra: 'Your own deployments are listed beside the serverless models; a deployment scaled to zero is woken by the first request, which waits for it.'
+    }
   }
 }
 

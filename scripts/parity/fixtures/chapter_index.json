@@ -777,6 +777,7 @@
      "openai": 80000,
      "grok": 140000,
      "moonshot": 140000,
+     "fireworks": 80000,
      "ollama": 20000
     }
    }

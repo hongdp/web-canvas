@@ -3,7 +3,8 @@ the four wire formats carrying a result's images, and the compaction weighing th
 import asyncio
 
 from test_agent import FakeBook, run_tool
-from wc_agent.tools.view_images import VIEW_PER_CALL, VIEW_PER_RUN, chapter_images, supports_vision, view_images_tool
+from wc_agent.tools.view_images import (VIEW_PER_CALL, VIEW_PER_RUN, chapter_images, probe_local_model, reset_vision_cache_for_tests,
+                                        supports_vision, supports_vision_for_config, view_images_tool)
 from wc_providers.anthropic import build_anthropic_request
 from wc_providers.gemini import build_gemini_request
 from wc_providers.openai_compat import build_openai_request
@@ -227,3 +228,379 @@ def test_a_full_size_picture_is_not_written_back_as_its_thumbnail(book, monkeypa
     assert run.status == "done", run.error
     stored = content_of("doc-2")
     assert A in stored and "60px" not in stored
+
+
+# ── local ollama / llama.cpp vision capability probing ───────────────────────
+
+import httpx  # noqa: E402
+import pytest  # noqa: E402
+from wc_agent.tools import view_images as view_images_mod  # noqa: E402
+
+
+class _FakeStreamResponse:
+    def __init__(self, status_code, chunks, delay_s=0.0):
+        self.status_code = status_code
+        self._chunks = chunks
+        self._delay_s = delay_s
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def aiter_bytes(self):
+        for chunk in self._chunks:
+            if self._delay_s:
+                await asyncio.sleep(self._delay_s)
+            yield chunk
+
+
+class _FakeAsyncClient:
+    """Drop-in replacement for httpx.AsyncClient that records kwargs and serves scripted streaming responses."""
+
+    def __init__(self, routes, recorded_kwargs, calls):
+        self._routes = routes
+        self._recorded_kwargs = recorded_kwargs
+        self._calls = calls
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def stream(self, method, url, json=None, **kwargs):
+        self._calls.append((method, url, json))
+        handler = self._routes.get((method, url))
+        outcome = handler(json) if callable(handler) else handler
+        if isinstance(outcome, Exception):
+            raise outcome
+        if isinstance(outcome, _FakeStreamResponse):
+            return outcome
+        if outcome is None:
+            return _FakeStreamResponse(404, [])
+        status, body = outcome
+        raw = json_mod.dumps(body).encode("utf-8") if body is not None else b""
+        return _FakeStreamResponse(status, [raw])
+
+
+json_mod = json
+
+
+def _patch_probe_client(monkeypatch, routes):
+    recorded_kwargs = []
+    calls = []
+
+    def factory(**kwargs):
+        recorded_kwargs.append(kwargs)
+        return _FakeAsyncClient(routes, recorded_kwargs, calls)
+
+    monkeypatch.setattr(view_images_mod.httpx, "AsyncClient", factory)
+    return recorded_kwargs, calls
+
+
+def test_local_vision_probe_detects_llama_cpp_modalities_and_capabilities(monkeypatch):
+    reset_vision_cache_for_tests()
+    url = "http://127.0.0.1:8001/v1"
+    routes = {
+        ("GET", f"{url}/models"): (200, {
+            "data": [
+                {"id": "local-vision-model", "architecture": {"input_modalities": ["text", "image"]}},
+                {"id": "local-text-model", "architecture": {"input_modalities": ["text"]}},
+            ],
+            "models": [
+                {"name": "cap-vision", "capabilities": ["completion", "multimodal"]},
+                {"name": "cap-text", "capabilities": ["completion"]},
+            ],
+        }),
+    }
+    recorded_kwargs, calls = _patch_probe_client(monkeypatch, routes)
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": url, "model": "local-vision-model"})) is True
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": url, "model": "local-text-model"})) is False
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": url, "model": "cap-vision"})) is True
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": url, "model": "cap-text"})) is False
+    assert all(k.get("trust_env") is False and k.get("follow_redirects") is False for k in recorded_kwargs)
+    assert all(m == "GET" for m, _, _ in calls)
+
+
+def test_local_vision_probe_supports_ipv6_loopback_and_blank_model_sole_entry(monkeypatch):
+    reset_vision_cache_for_tests()
+    routes = {
+        ("GET", "http://[::1]:8001/v1/models"): (200, {
+            "data": [{"id": "sole-vision", "architecture": {"input_modalities": ["text", "image"]}}],
+        }),
+    }
+    _patch_probe_client(monkeypatch, routes)
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": "http://[::1]:8001/v1", "model": ""})) is True
+
+
+def test_local_vision_probe_falls_through_to_ollama_api_show(monkeypatch):
+    reset_vision_cache_for_tests()
+    base = "http://127.0.0.1:11434/v1"
+    routes = {
+        ("GET", f"{base}/models"): (200, {
+            "data": [{"id": "vl-model"}, {"id": "text-model"}, {"id": "legacy-vl"}, {"id": "proj-vl"}],
+        }),
+        ("POST", "http://127.0.0.1:11434/api/show"): lambda body: (
+            (200, {"capabilities": ["completion", "vision", "tools"]}) if body == {"name": "vl-model"} else
+            (200, {"capabilities": ["completion", "tools"]}) if body == {"name": "text-model"} else
+            (200, {"model_info": {"clip.vision.block_count": 24}}) if body == {"name": "legacy-vl"} else
+            (200, {"projector_info": {"general.architecture": "clip"}}) if body == {"name": "proj-vl"} else
+            (404, {"error": "not found"})
+        ),
+    }
+    _, calls = _patch_probe_client(monkeypatch, routes)
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": "", "model": "vl-model"})) is True
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": base, "model": "text-model"})) is False
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": base, "model": "legacy-vl"})) is True
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": base, "model": "proj-vl"})) is True
+    assert ("POST", "http://127.0.0.1:11434/api/show", {"name": "vl-model"}) in calls
+
+
+@pytest.mark.parametrize("bad_url", [
+    "http://198.51.100.2:11434/v1",
+    "http://example.com:8001/v1",
+    "http://user:pass@127.0.0.1:8001/v1",
+    "ftp://127.0.0.1:8001/v1",
+    "http://127.0.0.1:8001/v1?x=1",
+    "http://127.0.0.1:8001/v1#frag",
+    "http://127.0.0.1:99999/v1",
+    "http://127.0.0.1:8001/v1\x01",
+    "http://127.0.0.1:8001/v1 bad",
+])
+def test_local_vision_probe_rejects_non_loopback_and_malformed_urls_without_network(monkeypatch, bad_url):
+    reset_vision_cache_for_tests()
+    _, calls = _patch_probe_client(monkeypatch, {})
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": bad_url, "model": "local-vision-model"})) is False
+    assert calls == []
+
+
+def test_local_vision_probe_skips_network_for_cloud_and_other_providers(monkeypatch):
+    reset_vision_cache_for_tests()
+    _, calls = _patch_probe_client(monkeypatch, {})
+    assert asyncio.run(supports_vision_for_config("anthropic", {"model": "claude-sonnet-5-5"})) is True
+    assert asyncio.run(supports_vision_for_config("moonshot", {"model": "kimi-k3"})) is False
+    assert calls == []
+
+
+def test_local_vision_probe_uses_cache_when_stopped_loading_or_swapped_and_refreshes_when_up(monkeypatch):
+    reset_vision_cache_for_tests()
+    routes = {
+        ("GET", "http://127.0.0.1:8001/v1/models"): (200, {
+            "data": [{"id": "local-vision-model", "architecture": {"input_modalities": ["text", "image"]}}],
+        }),
+    }
+    _patch_probe_client(monkeypatch, routes)
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": "http://127.0.0.1:8001/v1", "model": "local-vision-model"})) is True
+
+    # Another model temporarily occupies the same shared port — keeps cached True without clobbering.
+    _patch_probe_client(monkeypatch, {
+        ("GET", "http://127.0.0.1:8001/v1/models"): (200, {
+            "data": [{"id": "other-text-model", "architecture": {"input_modalities": ["text"]}}],
+        }),
+    })
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": "http://127.0.0.1:8001/v1", "model": "local-vision-model"})) is True
+
+    # Non-200 (e.g. 302/429 during swap) — keeps cached True without clobbering.
+    _patch_probe_client(monkeypatch, {
+        ("GET", "http://127.0.0.1:8001/v1/models"): (302, None),
+    })
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": "http://127.0.0.1:8001/v1", "model": "local-vision-model"})) is True
+
+    # Server stopped (ConnectError) — localhost canonicalizes to the same cache key as 127.0.0.1.
+    _patch_probe_client(monkeypatch, {
+        ("GET", "http://localhost:8001/v1/models"): httpx.ConnectError("connection refused"),
+    })
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": "http://localhost:8001/v1", "model": "local-vision-model"})) is True
+
+    # Server booting (503 Loading Model) — keeps cached True without overwriting it.
+    _patch_probe_client(monkeypatch, {
+        ("GET", "http://127.0.0.1:8001/v1/models"): (503, {"error": {"message": "Loading model"}}),
+    })
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": "http://127.0.0.1:8001/v1", "model": "local-vision-model"})) is True
+
+    # Server restarted in text-only mode — live probe refreshes cache to False.
+    _patch_probe_client(monkeypatch, {
+        ("GET", "http://127.0.0.1:8001/v1/models"): (200, {
+            "data": [{"id": "local-vision-model", "architecture": {"input_modalities": ["text"]}}],
+        }),
+    })
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": "http://127.0.0.1:8001/v1", "model": "local-vision-model"})) is False
+
+
+def test_local_vision_probe_caps_payload_size_and_wall_clock_deadline(monkeypatch):
+    reset_vision_cache_for_tests()
+    monkeypatch.setattr(view_images_mod, "_LOCAL_VISION_MAX_BYTES", 64)
+    monkeypatch.setattr(view_images_mod, "_LOCAL_VISION_PROBE_TIMEOUT_S", 0.05)
+
+    # Oversized stream is cut off cleanly and returns False (or cached value).
+    _patch_probe_client(monkeypatch, {
+        ("GET", "http://127.0.0.1:8001/v1/models"): _FakeStreamResponse(200, [b"x" * 40, b"y" * 40]),
+    })
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": "http://127.0.0.1:8001/v1", "model": "local-vision-model"})) is False
+
+    # Slow-trickle stream is cut off by wall-clock deadline.
+    _patch_probe_client(monkeypatch, {
+        ("GET", "http://127.0.0.1:8001/v1/models"): _FakeStreamResponse(200, [b"{", b"}"], delay_s=0.1),
+    })
+    assert asyncio.run(supports_vision_for_config("ollama", {"baseUrl": "http://127.0.0.1:8001/v1", "model": "local-vision-model"})) is False
+
+
+def test_run_engine_offers_view_images_to_multimodal_local_ollama_model(book, monkeypatch):
+    reset_vision_cache_for_tests()
+    _fake_view(monkeypatch)
+    _patch_probe_client(monkeypatch, {
+        ("GET", "http://127.0.0.1:8001/v1/models"): (200, {
+            "data": [{"id": "local-vision-model", "architecture": {"input_modalities": ["text", "image"]}}],
+        }),
+    })
+    server_content.save_document_content("alice", "book-1", "doc-1", f"<p>开头。</p><p>{A}</p>")
+    provider = Capturing([{"text": "", "calls": [("v1", "view_images", json.dumps({"chapter": "1"}))]}, "好。"])
+    monkeypatch.setattr(server_generation, "_dispatch_provider", provider)
+    req = request("看图")
+    req["provider"] = "ollama"
+    req["config"] = {"apiKey": "ollama-no-key", "baseUrl": "http://127.0.0.1:8001/v1", "model": "local-vision-model"}
+
+    async def main():
+        run = book.submit("alice", "book-1", req)
+        await settle(run)
+        return run
+
+    run = asyncio.run(main())
+    assert run.status == "done", run.error
+    assert provider.results and provider.results[0]["images"] == ["data:image/jpeg;base64,QUJD"]
+
+
+def test_probe_local_model_extracts_context_window_from_models_and_ollama_show(monkeypatch):
+    reset_vision_cache_for_tests()
+    url = "http://127.0.0.1:8001/v1"
+    _patch_probe_client(monkeypatch, {
+        ("GET", f"{url}/models"): (200, {
+            "data": [
+                {
+                    "id": "local-vision-model",
+                    "architecture": {"input_modalities": ["text", "image"]},
+                    # n_ctx must win over n_ctx_train (server launch flag vs training max).
+                    "meta": {"n_ctx": 98304, "n_ctx_train": 1048576},
+                },
+                {
+                    "id": "compat-len-model",
+                    "architecture": {"input_modalities": ["text"]},
+                    "context_length": 65536,
+                },
+                {
+                    "id": "bad-bool-ctx",
+                    "architecture": {"input_modalities": ["text"]},
+                    "meta": {"n_ctx": True},
+                    "context_length": -1,
+                },
+            ],
+        }),
+    })
+    assert asyncio.run(probe_local_model("ollama", {"baseUrl": url, "model": "local-vision-model"})) == {
+        "vision": True, "contextWindow": 98304,
+    }
+    assert asyncio.run(probe_local_model("ollama", {"baseUrl": url, "model": "compat-len-model"})) == {
+        "vision": False, "contextWindow": 65536,
+    }
+    assert asyncio.run(probe_local_model("ollama", {"baseUrl": url, "model": "bad-bool-ctx"})) == {
+        "vision": False, "contextWindow": None,
+    }
+
+    # Stock Ollama /api/show path: reads model_info["*.context_length"] and ignores *.vision.*.
+    base = "http://127.0.0.1:11434/v1"
+    _patch_probe_client(monkeypatch, {
+        ("GET", f"{base}/models"): (200, {"data": [{"id": "vl-model"}]}),
+        ("POST", "http://127.0.0.1:11434/api/show"): (200, {
+            "capabilities": ["completion", "vision"],
+            "model_info": {
+                "clip.vision.context_length": 4096,
+                "llama.context_length": 65536,
+            },
+        }),
+    })
+    assert asyncio.run(probe_local_model("ollama", {"baseUrl": base, "model": "vl-model"})) == {
+        "vision": True, "contextWindow": 65536,
+    }
+
+
+def test_probe_local_model_preserves_cached_context_window_when_stopped_and_refreshes(monkeypatch):
+    reset_vision_cache_for_tests()
+    url = "http://127.0.0.1:8001/v1"
+    _patch_probe_client(monkeypatch, {
+        ("GET", f"{url}/models"): (200, {
+            "data": [{
+                "id": "local-vision-model",
+                "architecture": {"input_modalities": ["text", "image"]},
+                "meta": {"n_ctx": 98304},
+            }],
+        }),
+    })
+    assert asyncio.run(probe_local_model("ollama", {"baseUrl": url, "model": "local-vision-model"})) == {
+        "vision": True, "contextWindow": 98304,
+    }
+
+    # Stopped server keeps both cached vision and contextWindow across localhost/127.0.0.1.
+    _patch_probe_client(monkeypatch, {
+        ("GET", "http://localhost:8001/v1/models"): httpx.ConnectError("connection refused"),
+    })
+    assert asyncio.run(probe_local_model("ollama", {"baseUrl": "http://localhost:8001/v1", "model": "local-vision-model"})) == {
+        "vision": True, "contextWindow": 98304,
+    }
+
+    # Restarted with a smaller context window and text-only: live probe refreshes both fields.
+    _patch_probe_client(monkeypatch, {
+        ("GET", f"{url}/models"): (200, {
+            "data": [{
+                "id": "local-vision-model",
+                "architecture": {"input_modalities": ["text"]},
+                "meta": {"n_ctx": 49152},
+            }],
+        }),
+    })
+    assert asyncio.run(probe_local_model("ollama", {"baseUrl": url, "model": "local-vision-model"})) == {
+        "vision": False, "contextWindow": 49152,
+    }
+
+
+def test_run_engine_prefers_probed_context_window_over_missing_or_stale_client_value(book, monkeypatch):
+    reset_vision_cache_for_tests()
+    _patch_probe_client(monkeypatch, {
+        ("GET", "http://127.0.0.1:8001/v1/models"): (200, {
+            "data": [{
+                "id": "local-vision-model",
+                "architecture": {"input_modalities": ["text", "image"]},
+                "meta": {"n_ctx": 98304},
+            }],
+        }),
+    })
+    observed = {}
+    base_provider = Capturing(["好。"])
+
+    async def spy(job, provider, config, messages):
+        run = book.get("alice", job.meta["runId"])
+        observed["prompt_token_limit"] = run.agent.prompt_token_limit
+        observed["read_call_cap"] = run.agent.ctx.run.read_call_cap
+        observed["batch_chars"] = run.agent.ctx.analyze.plan("t", [{"id": "d", "title": "T", "content": "<p>abc</p>"}])["batchChars"]
+        return await base_provider(job, provider, config, messages)
+
+    monkeypatch.setattr(server_generation, "_dispatch_provider", spy)
+    req = request("看图")
+    req["provider"] = "ollama"
+    req["config"] = {"apiKey": "ollama-no-key", "baseUrl": "http://127.0.0.1:8001/v1", "model": "local-vision-model", "maxOutputTokens": 8192}
+    # Stale client window (e.g. from before a server restart with larger --ctx-size).
+    req["contextWindowTokens"] = 16384
+
+    async def main():
+        run = book.submit("alice", "book-1", req)
+        await settle(run)
+        return run
+
+    run = asyncio.run(main())
+    assert run.status == "done", run.error
+    # Prompt limit reflects probed 98304 - 8192 = 90112, not stale 16384 - 8192 = 8192.
+    assert observed["prompt_token_limit"] == 98304 - 8192
+    assert observed["read_call_cap"] == int(98304 * 0.3)
+    # Dynamic analyze batch size scales from the probed 98304 window rather than the static 20k fallback.
+    assert observed["batch_chars"] > 200_000

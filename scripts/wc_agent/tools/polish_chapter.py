@@ -1,4 +1,4 @@
-"""Port of src/agent/tools/polishChapter.ts."""
+"""polish_chapter: a chapter rewritten by the polish model (formerly src/agent/tools/polishChapter.ts)."""
 from typing import Any, Dict
 
 from wc_text.chapters import cite_chapter
@@ -6,7 +6,7 @@ from wc_text.paragraphs import chapter_chars
 
 from ..registry import Tool
 from ..types import ToolContext, result
-from .document_writes import commit_doc, doc_state, edited_meanwhile, resolve_target, touch, user_edited, with_loaded
+from .chapter_state import commit_doc, doc_state, edited_meanwhile, resolve_target, touch, user_edited
 
 
 async def _polish_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str, Any]) -> Dict[str, Any]:
@@ -36,6 +36,7 @@ async def _polish_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str
             st.dirty = True
             commit_doc(ctx, target, st)
             ctx.run.html_shown.discard(target["id"])
+            ctx.run.opaque_writes.add(target["id"])
         touch(ctx, target, "polished", outcome["polished"], outcome["chunks"] - outcome["polished"])
         summary = f"{outcome['polished']} of {outcome['chunks']} chunk(s) rewritten"
         return result(outcome["polished"] > 0,
@@ -45,7 +46,7 @@ async def _polish_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str
                       + (' Its text changed: read it again (format "html") before editing it.' if outcome["polished"] > 0 else ""),
                       f"✨ polished {cite_chapter(target)} ({summary})", retryable=False)
 
-    return await with_loaded(ctx, target, body)
+    return await body()
 
 
 polish_chapter_tool = Tool(

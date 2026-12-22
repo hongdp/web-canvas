@@ -269,7 +269,7 @@ def test_anthropic_cache_hint_after_merged_tool_results_lands_on_its_own_message
 
 
 def test_anthropic_cache_hint_on_a_merged_tool_result_marks_that_merged_message():
-    # Mirrors providerMessages.ts `sourceIndex`: a hint maps to the MESSAGE the
+    # The builder's `source_index`: a hint maps to the MESSAGE the
     # source landed in, and the breakpoint goes on that message's last block.
     history = _tool_history()
     history[3]["cacheHint"] = True  # the FIRST of the two merged results
@@ -544,8 +544,8 @@ def test_gemini_stream_reports_function_call_like_streamGemini():
 # Both providers check these on replay when reasoning is on: Anthropic wants
 # the tool_use turn back with its thinking blocks verbatim and first, Gemini 3
 # wants the first call of each step back with its thoughtSignature (400
-# otherwise). Mirrors the TS side (providerMessages.test.ts,
-# llmReasoningReplay.test.ts, remoteGeneration.test.ts).
+# otherwise). The job client's half is tested on the TS side
+# (remoteGeneration.test.ts).
 
 THINKING = {"type": "thinking", "thinking": "Need chapter 3 first.", "signature": "EqQBCgIYAhIM1gbc+/=="}
 REDACTED = {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix/LafPsn4a"}
@@ -713,9 +713,39 @@ def test_moonshot_stream_keeps_reasoning_content_as_one_thinking_block():
     assert job.thinking_blocks == [{"type": "thinking", "thinking": "第三章先读。", "signature": ""}]
     blocks = [e for e in events if e.get("type") == "thinking_block"]
     assert blocks == [{"type": "thinking_block", "index": 0, "block": KIMI_REASONING}]
-    # The same deltas on another Chat Completions provider are shown live and not kept.
-    job2, _ = _run_job_watching("ollama", {"model": "qwen3", "baseUrl": "http://localhost:11434/v1", "apiKey": "ollama-no-key"}, _FakeStreamResponse(lines=lines))
+    # The same deltas on a provider without keeps_reasoning are shown live and not kept.
+    job2, _ = _run_job_watching("openai", {"model": "gpt-4o", "baseUrl": "https://llm.example.com/v1", "apiKey": "k"}, _FakeStreamResponse(lines=lines))
     assert job2.thinking_blocks == []
+
+
+def test_local_ollama_and_runpod_keep_and_replay_reasoning_content():
+    lines = [
+        _sse({"choices": [{"delta": {"reasoning_content": "第三章"}}]}),
+        _sse({"choices": [{"delta": {"reasoning_content": "先读。"}}]}),
+        _sse({"choices": [{"delta": {"content": "好。"}}]}),
+        "data: [DONE]",
+    ]
+    for provider, base_url in (("ollama", "http://127.0.0.1:11434/v1"), ("runpod", "https://pod.proxy.runpod.net/v1")):
+        job, _ = _run_job_watching(provider, {"model": "qwen3", "baseUrl": base_url, "apiKey": "ollama-no-key"}, _FakeStreamResponse(lines=lines))
+        assert job.thinking_blocks == [{"type": "thinking", "thinking": "第三章先读。", "signature": ""}]
+        _, _, body = server_generation.build_openai_request(
+            {"model": "qwen3", "baseUrl": base_url, "apiKey": "ollama-no-key"},
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "", "thinking": job.thinking_blocks,
+                 "toolCalls": [{"id": "c1", "name": "read", "argumentsText": "{}"}]},
+                {"role": "tool", "toolCallId": "c1", "name": "read", "content": "ok"},
+            ],
+            provider,
+        )
+        assert body["messages"][1]["reasoning_content"] == "第三章先读。"
+        # Non-thinking assistant turns carry no reasoning_content field.
+        _, _, plain = server_generation.build_openai_request(
+            {"model": "llama3", "baseUrl": base_url, "apiKey": "ollama-no-key"},
+            [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}],
+            provider,
+        )
+        assert "reasoning_content" not in plain["messages"][1]
 
 
 def _anthropic_thinking_lines():
@@ -875,9 +905,8 @@ def test_note_tool_call_keeps_the_last_non_empty_signature():
 
 
 def test_tool_choice_none_keeps_tools_but_forbids_a_new_call_per_provider():
-    """The agentic run's final step (agent/run.ts STEP_LIMIT_NOTE): tools stay
-    in the request — earlier calls reference them — but no new call is allowed.
-    Mirrors streamOpenAI / streamAnthropic / streamGemini."""
+    """The agentic run's final step (STEP_LIMIT_NOTE, wc_agent/run.py): tools stay
+    in the request — earlier calls reference them — but no new call is allowed."""
     tools = [{"type": "function", "function": {"name": "read_chapter", "description": "d", "parameters": {"type": "object"}}}]
     config = {"apiKey": "k", "model": "m", "baseUrl": "https://x", "tools": tools, "toolChoice": "none"}
     messages = [{"role": "user", "content": "hi"}]
@@ -895,3 +924,34 @@ def test_tool_choice_none_keeps_tools_but_forbids_a_new_call_per_provider():
     plain = dict(config)
     plain.pop("toolChoice")
     assert "tool_choice" not in server_generation.build_openai_request(plain, messages, "grok")[2]
+
+
+def test_fireworks_request_resolves_effort_routes_by_conversation_and_replays_reasoning():
+    history = _tool_history()
+    history[2]["thinking"] = [KIMI_REASONING]
+    url, headers, body = server_generation.build_openai_request(
+        {"model": "accounts/fireworks/models/glm-5p3-flash", "baseUrl": "https://api.fireworks.ai/inference/v1", "apiKey": "fw",
+         "conversationId": "book-1"}, history, "fireworks",
+    )
+    assert url == "https://api.fireworks.ai/inference/v1/chat/completions"
+    assert headers["Authorization"] == "Bearer fw" and headers["x-session-affinity"] == "book-1"
+    # Never chosen: this app's low, not the model's own default.
+    assert body["reasoning_effort"] == "low" and body["stream_options"] == {"include_usage": True}
+    assert body["messages"][2]["reasoning_content"] == "第三章先读。"
+    _, headers2, chosen = server_generation.build_openai_request(
+        {"model": "accounts/example/deployments/abc123", "baseUrl": "https://api.fireworks.ai/inference/v1", "apiKey": "fw",
+         "reasoningEffort": "default"}, history, "fireworks",
+    )
+    assert "reasoning_effort" not in chosen and "x-session-affinity" not in headers2
+
+
+def test_fireworks_stream_keeps_reasoning_content_as_one_thinking_block():
+    lines = [
+        _sse({"choices": [{"delta": {"reasoning_content": "第三章"}}]}),
+        _sse({"choices": [{"delta": {"reasoning_content": "先读。"}}]}),
+        _sse({"choices": [{"delta": {"content": "好。"}}]}),
+        "data: [DONE]",
+    ]
+    job, _ = _run_job_watching("fireworks", {"model": "accounts/fireworks/models/kimi-k3", "baseUrl": "https://api.fireworks.ai/inference/v1", "apiKey": "fw"},
+                               _FakeStreamResponse(lines=lines))
+    assert job.buffer == "好。" and job.thinking_blocks == [KIMI_REASONING]

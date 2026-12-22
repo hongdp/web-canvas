@@ -1,12 +1,12 @@
 /**
  * The app's half of an editor paste's image import (utils/pastedImages.ts;
- * components/editorExtensions.ts `PastedImageImport`; the server half is
+ * components/pastedImageImport.ts `PastedImageImport`; the server half is
  * scripts/server_web.py `paste_images`): remote addresses in, data URLs out,
  * and how a landed import reaches a chapter whose editor is gone.
  */
 import { useAppStore, isEditLocked } from '../store/useAppStore'
 import { replaceImageSrcs, IMPORT_RETRY_MS } from '../utils/pastedImages'
-import { chapterGone, chapterImports, chapterSettled, isChapterMounted, type ImportLanding } from '../components/editorExtensions'
+import { chapterGone, chapterImports, chapterSettled, isChapterMounted, type ImportLanding } from '../components/pastedImageImport'
 import { onChapterAdopted } from '../store/documentSync'
 
 /**

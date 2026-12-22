@@ -1,5 +1,8 @@
+import { memo } from 'react'
 import { Sparkles, X } from 'lucide-react'
+import { useShallow } from 'zustand/react/shallow'
 import { useAppStore } from '../store/useAppStore'
+import { formatSnapshotTime } from '../utils/dateFormat'
 
 interface VersionHistorySidebarProps {
   isHistoryOpen: boolean
@@ -12,14 +15,21 @@ interface VersionHistorySidebarProps {
  * DOM/classes); open state stays in App because backdrops and the canvas
  * header toggle also drive it.
  */
-export function VersionHistorySidebar({ isHistoryOpen, onClose }: VersionHistorySidebarProps) {
+function VersionHistorySidebarImpl({ isHistoryOpen, onClose }: VersionHistorySidebarProps) {
   const {
     versions,
     activeDocumentId,
     createVersionSnapshot,
     restoreVersion,
     deleteVersionSnapshot
-  } = useAppStore()
+  } = useAppStore(useShallow(s => ({
+    versions: s.versions,
+    activeDocumentId: s.activeDocumentId,
+    createVersionSnapshot: s.createVersionSnapshot,
+    restoreVersion: s.restoreVersion,
+    deleteVersionSnapshot: s.deleteVersionSnapshot,
+  })))
+  const chapterVersions = versions.filter(v => v.documentId === activeDocumentId)
 
   return (
     <aside className={`history-sidebar ${isHistoryOpen ? 'open' : 'collapsed'}`}>
@@ -45,24 +55,17 @@ export function VersionHistorySidebar({ isHistoryOpen, onClose }: VersionHistory
         </div>
       </div>
       <div className="history-list">
-        {versions.filter(v => v.documentId === activeDocumentId).length === 0 ? (
+        {chapterVersions.length === 0 ? (
           <div style={{ padding: '2rem 1rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
             No snapshots taken yet for this chapter.
           </div>
         ) : (
-          versions
-            .filter(v => v.documentId === activeDocumentId)
+          chapterVersions
             .map((version) => (
               <div key={version.id} className="history-item">
                 <span className="history-item-title">{version.title}</span>
                 <span className="history-item-time">
-                  {new Date(version.timestamp).toLocaleString([], {
-                    month: '2-digit',
-                    day: '2-digit',
-                    hour: '2-digit',
-                    minute: '2-digit',
-                    second: '2-digit'
-                  })}
+                  {formatSnapshotTime(version.timestamp)}
                 </span>
                 <div className="history-item-actions">
                   <button
@@ -90,3 +93,7 @@ export function VersionHistorySidebar({ isHistoryOpen, onClose }: VersionHistory
     </aside>
   )
 }
+
+// memo() around a named declaration, not an inline function: the react-hooks
+// lint rules do not look inside a component written as memo(function …).
+export const VersionHistorySidebar = memo(VersionHistorySidebarImpl)

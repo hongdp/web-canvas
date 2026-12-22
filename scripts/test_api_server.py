@@ -8,6 +8,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import api_server
 import server_auth
 import server_db
+import server_documents
 import server_generation
 import wc_providers.common  # noqa: E402
 
@@ -1000,6 +1001,7 @@ def test_generation_retries_without_effort_when_the_provider_rejects_it():
 def test_generation_reasoning_rejection_matcher_is_not_a_blanket_retry():
     assert server_generation._is_reasoning_effort_rejection("Unsupported parameter: reasoning_effort")
     assert server_generation._is_reasoning_effort_rejection("thinking is not supported for this model")
+    assert server_generation._is_reasoning_effort_rejection("Model m does not support reasoning_effort")
     # Unrelated failures must still fail — retrying them just doubles the cost.
     assert not server_generation._is_reasoning_effort_rejection("Incorrect API key provided.")
     assert not server_generation._is_reasoning_effort_rejection("429 rate limit exceeded")
@@ -1045,24 +1047,151 @@ def test_generation_tolerates_a_trailing_slash_in_the_base_url():
     assert anthropic_url == "https://a/v1/messages"
 
 
-def test_generation_ollama_request_omits_auth_and_stream_options():
+def test_generation_ollama_request_omits_auth_and_requests_usage():
     job = _new_job()
     captured = []
     _run_job(
         job, "ollama",
         {"apiKey": "ollama-no-key", "model": "llama3", "baseUrl": "http://localhost:11434/v1"},
         [{"role": "user", "content": "hi"}],
-        _FakeStreamResponse(lines=['data: {"choices":[{"delta":{"content":"yo"}}]}', "data: [DONE]"]),
+        _FakeStreamResponse(lines=[
+            'data: {"choices":[{"delta":{"content":"yo"}}]}',
+            'data: {"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":3,'
+            '"prompt_tokens_details":{"cached_tokens":30}}}',
+            "data: [DONE]",
+        ]),
         captured,
     )
 
     request = captured[0]
     assert request["url"] == "http://localhost:11434/v1/chat/completions"
     assert "Authorization" not in request["headers"]
-    # Ollama rejects stream_options; it must never be sent.
-    assert "stream_options" not in request["body"]
+    assert request["body"]["stream_options"] == {"include_usage": True}
     assert job.buffer == "yo"
-    assert job.usage is None
+    assert job.usage == {
+        "promptTokens": 42,
+        "completionTokens": 3,
+        "cachedPromptTokens": 30,
+        "reasoningTokens": 0,
+    }
+
+
+def test_generation_ollama_retries_without_stream_options_on_legacy_400():
+    from contextlib import asynccontextmanager
+
+    job = _new_job()
+    attempts = []
+
+    class _LegacyRejectThenAccept:
+        def __init__(self):
+            self.calls = 0
+
+        @property
+        def status_code(self):
+            return 400 if self.calls == 1 else 200
+
+        async def aread(self):
+            return b'{"error":{"message":"unknown field: stream_options"}}'
+
+        async def aiter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"legacy-ok"}}]}'
+            yield "data: [DONE]"
+
+    response = _LegacyRejectThenAccept()
+
+    @asynccontextmanager
+    async def fake_stream(url, headers, body, read_timeout=None):
+        response.calls += 1
+        attempts.append(body)
+        yield response
+
+    with patch.object(wc_providers.common, "_http_stream", fake_stream):
+        asyncio.run(server_generation.run_job(
+            job, "ollama",
+            {"apiKey": "ollama-no-key", "model": "llama3", "baseUrl": "http://127.0.0.1:11434/v1"},
+            [{"role": "user", "content": "hi"}],
+        ))
+
+    assert len(attempts) == 2
+    assert attempts[0]["stream_options"] == {"include_usage": True}
+    assert "stream_options" not in attempts[1]
+    assert job.status == "done"
+    assert job.buffer == "legacy-ok"
+
+
+def test_generation_ollama_recovers_from_both_stream_options_and_reasoning_rejection():
+    from contextlib import asynccontextmanager
+
+    job = _new_job()
+    attempts = []
+
+    class _RejectBothThenAccept:
+        def __init__(self):
+            self.calls = 0
+
+        @property
+        def status_code(self):
+            return 200 if self.calls >= 3 else 400
+
+        async def aread(self):
+            if self.calls == 1:
+                return b'{"error":{"message":"Unsupported parameter: stream_options"}}'
+            return b'{"error":{"message":"Unsupported parameter: reasoning_effort"}}'
+
+        async def aiter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"ok"}}]}'
+            yield "data: [DONE]"
+
+    response = _RejectBothThenAccept()
+
+    @asynccontextmanager
+    async def fake_stream(url, headers, body, read_timeout=None):
+        response.calls += 1
+        attempts.append(body)
+        yield response
+
+    with patch.object(wc_providers.common, "_http_stream", fake_stream):
+        asyncio.run(server_generation.run_job(
+            job, "ollama",
+            {"apiKey": "ollama-no-key", "model": "muse-glimmer-1.5-30b", "baseUrl": "http://127.0.0.1:8001/v1", "reasoningEffort": "high"},
+            [{"role": "user", "content": "hi"}],
+        ))
+
+    assert len(attempts) == 3
+    assert attempts[0]["stream_options"] == {"include_usage": True} and attempts[0]["reasoning_effort"] == "high"
+    assert "stream_options" not in attempts[1] and attempts[1]["reasoning_effort"] == "high"
+    assert "stream_options" not in attempts[2] and "reasoning_effort" not in attempts[2]
+    assert job.status == "done" and job.buffer == "ok"
+
+
+def test_generation_stream_options_rejection_matcher_requires_400_or_422():
+    err_400 = wc_providers.common.ProviderError("Ollama API error (400): unknown field stream_options", status=400)
+    err_422 = wc_providers.common.ProviderError("Ollama API error (422): extra inputs are not permitted: include_usage", status=422)
+    err_500 = wc_providers.common.ProviderError("Ollama API error (500): stream_options unsupported", status=500)
+    err_other = wc_providers.common.ProviderError("Ollama API error (400): invalid model", status=400)
+    assert server_generation._is_stream_options_rejection(err_400)
+    assert server_generation._is_stream_options_rejection(err_422)
+    assert not server_generation._is_stream_options_rejection(err_500)
+    assert not server_generation._is_stream_options_rejection(err_other)
+
+
+def test_generation_local_reasoning_effort_resolves_per_model():
+    msgs = [{"role": "user", "content": "hi"}]
+    for provider in ("ollama", "runpod"):
+        def body(model, effort=None, _p=provider):
+            cfg = {"apiKey": "ollama-no-key", "model": model, "baseUrl": "http://localhost:11434/v1"}
+            if effort is not None:
+                cfg["reasoningEffort"] = effort
+            return server_generation.build_openai_request(cfg, msgs, _p)[2]
+
+        # muse-glimmer defaults to xhigh on the server template, so unset resolves to this app's low.
+        assert body("muse-glimmer-1.5-30b")["reasoning_effort"] == "low"
+        assert body("muse-glimmer-1.5-30b", "high")["reasoning_effort"] == "high"
+        assert "reasoning_effort" not in body("muse-glimmer-1.5-30b", "default")
+        assert "reasoning_effort" not in body("muse-glimmer-1.5-30b", "minimal")
+        # Other local models keep sending no reasoning_effort parameter.
+        assert "reasoning_effort" not in body("llama3")
+        assert "reasoning_effort" not in body("llama3", "high")
 
 
 def test_generation_grok_request_sets_conversation_cache_header():
@@ -1414,7 +1543,8 @@ def test_document_put_returns_the_book_stamp_it_wrote(tmp_path, monkeypatch):
 
 def test_delete_and_reorder_return_the_book_stamp(tmp_path, monkeypatch):
     make_request = _seed_book(tmp_path, monkeypatch)
-    monkeypatch.setattr(api_server, "delete_document_content", lambda *a: None)
+    # The delete route runs server_documents.delete_document, which owns the name it calls.
+    monkeypatch.setattr(server_documents, "delete_document_content", lambda *a: None)
 
     reordered = asyncio.run(api_server.reorder_documents(
         make_request("PUT", "/api/books/book-1/documents/reorder",
@@ -1714,6 +1844,174 @@ def test_book_save_keeps_an_agentic_turns_record(tmp_path, monkeypatch):
     assert "agent" not in by_id["u1"]
 
 
+_CONVERSATION = [
+    {"id": "u1", "role": "user", "content": "hello", "timestamp": "2026-10-05T00:00:00Z"},
+    {"id": "a1", "role": "assistant", "content": "hi", "timestamp": "2026-10-05T00:00:01Z", "thinking": "thought",
+     "model": "m-1", "inputTokens": 12, "outputTokens": 3, "cacheHitTokens": 5,
+     "agent": {"status": "done", "steps": 2}, "reasoningItems": [{"type": "reasoning", "id": "r-1"}]},
+    {"id": "u2", "role": "user", "content": "more", "timestamp": "2026-10-05T00:00:02Z"},
+]
+
+
+def _message_rows(book_id="book-1", with_rowid=False):
+    conn = server_db.get_db()
+    try:
+        columns = ("rowid, " if with_rowid else "") + (
+            "id, role, content, timestamp, thinking, model, input_tokens, output_tokens, cache_hit_tokens,"
+            " sort_order, agent, reasoning_items")
+        return [tuple(r) for r in conn.execute(
+            f"SELECT {columns} FROM messages WHERE username = 'alice' AND book_id = ? ORDER BY sort_order, rowid",
+            (book_id,)).fetchall()]
+    finally:
+        conn.close()
+
+
+def _trace_message_writes(monkeypatch):
+    """Every statement that writes the messages table through a route's connection, as it runs."""
+    writes = []
+
+    def traced_db():
+        conn = server_db.get_db()
+        conn.set_trace_callback(lambda sql: writes.append(sql) if (
+            "messages" in sql and sql.lstrip().upper().startswith(("INSERT", "DELETE", "UPDATE"))) else None)
+        return conn
+
+    monkeypatch.setattr(api_server, "get_db", traced_db)
+    return writes
+
+
+def test_a_book_save_with_an_unchanged_conversation_leaves_the_message_rows_alone(tmp_path, monkeypatch):
+    make_request = _seed_book(tmp_path, monkeypatch)
+    writes = _trace_message_writes(monkeypatch)
+
+    def save(messages):
+        return asyncio.run(api_server.update_book(make_request("PUT", "/api/books/book-1", {"messages": messages}), "book-1"))
+
+    save(_CONVERSATION)
+    assert [w.split()[0].upper() for w in writes] == ["DELETE", "INSERT", "INSERT", "INSERT"]
+    stored = _message_rows(with_rowid=True)
+    assert [r[1] for r in stored] == ["u1", "a1", "u2"]
+
+    # The same conversation again (what every debounced save sends): nothing is rewritten…
+    del writes[:]
+    conn = server_db.get_db()
+    try:
+        conn.execute("UPDATE books SET updated_at = '2026-10-01T00:00:00Z' WHERE id = 'book-1'")
+        conn.commit()
+    finally:
+        conn.close()
+    result = save(_json.loads(_json.dumps(_CONVERSATION)))
+    assert writes == []
+    assert _message_rows(with_rowid=True) == stored
+    # …and the save is still a save: the book carries the new stamp, and the response reports it.
+    assert result == {"success": True, "updatedAt": _book_stamp()}
+    assert result["updatedAt"] != "2026-10-01T00:00:00Z"
+
+    # A save without the conversation does not touch it either; an empty one clears it.
+    asyncio.run(api_server.update_book(make_request("PUT", "/api/books/book-1", {"bookTitle": "My Book"}), "book-1"))
+    assert writes == [] and _message_rows(with_rowid=True) == stored
+    save([])
+    assert [w.split()[0].upper() for w in writes] == ["DELETE"]
+    assert _message_rows() == []
+    # An empty conversation saved over an empty one is unchanged too.
+    del writes[:]
+    save([])
+    assert writes == []
+
+
+def _conversation_with(change):
+    messages = _json.loads(_json.dumps(_CONVERSATION))
+    change(messages)
+    return messages
+
+
+@pytest.mark.parametrize("change", [
+    lambda m: m[1].update(content="hi there"),
+    lambda m: m[0].update(timestamp="2026-10-05T00:00:09Z"),
+    lambda m: m[1].update(agent={"status": "done", "steps": 3}),
+    lambda m: m[1].pop("reasoningItems"),
+    lambda m: m[1].update(inputTokens=13),
+    lambda m: m[2].update(model="m-1"),
+    lambda m: m.append({"id": "a2", "role": "assistant", "content": "sure", "timestamp": "2026-10-05T00:00:03Z"}),
+    lambda m: m.pop(),
+    lambda m: m.pop(0),
+    lambda m: m.reverse(),
+    lambda m: m[0].update(id="u9"),
+], ids=["content", "timestamp", "agent", "no-reasoning", "tokens", "model", "added", "last-removed", "first-removed",
+        "reordered", "renamed"])
+def test_a_book_save_with_a_changed_conversation_stores_exactly_the_new_one(tmp_path, monkeypatch, change):
+    """Whatever differs, the rows end up as a save into an empty conversation would write them."""
+    make_request = _seed_book(tmp_path, monkeypatch)
+    conn = server_db.get_db()
+    try:
+        conn.execute("INSERT INTO books (id, username, title, active_document_id, created_at, updated_at)"
+                     " VALUES ('book-2', 'alice', 'Two', '', '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z')")
+        conn.commit()
+    finally:
+        conn.close()
+    writes = _trace_message_writes(monkeypatch)
+
+    def save(book_id, messages):
+        asyncio.run(api_server.update_book(make_request("PUT", f"/api/books/{book_id}", {"messages": messages}), book_id))
+
+    changed = _conversation_with(change)
+    save("book-1", _CONVERSATION)
+    del writes[:]
+    save("book-1", changed)
+    assert [w.split()[0].upper() for w in writes] == ["DELETE"] + ["INSERT"] * len(changed)
+    save("book-2", changed)  # nothing stored there: every row is written new
+
+    assert _message_rows("book-1") == _message_rows("book-2")
+    assert [(r[0], r[9]) for r in _message_rows("book-1")] == [(m["id"], idx) for idx, m in enumerate(changed)]
+    loaded = asyncio.run(api_server.get_book(make_request("GET", "/api/books/book-1"), "book-1"))
+    assert loaded["messages"] == changed
+
+
+def test_a_book_save_rewrites_rows_another_writer_left_in_a_different_shape(tmp_path, monkeypatch):
+    """A run appends its messages after the highest sort_order; the next save renumbers them from 0 as before."""
+    make_request = _seed_book(tmp_path, monkeypatch)
+    asyncio.run(api_server.update_book(make_request("PUT", "/api/books/book-1", {"messages": _CONVERSATION[:2]}), "book-1"))
+    conn = server_db.get_db()
+    try:
+        conn.execute("INSERT INTO messages (id, username, book_id, role, content, timestamp, sort_order)"
+                     " VALUES ('u2', 'alice', 'book-1', 'user', 'more', '2026-10-05T00:00:02Z', 7)")
+        conn.commit()
+    finally:
+        conn.close()
+    writes = _trace_message_writes(monkeypatch)
+
+    asyncio.run(api_server.update_book(make_request("PUT", "/api/books/book-1", {"messages": _CONVERSATION}), "book-1"))
+
+    assert [w.split()[0].upper() for w in writes] == ["DELETE", "INSERT", "INSERT", "INSERT"]
+    assert [(r[0], r[9]) for r in _message_rows()] == [("u1", 0), ("a1", 1), ("u2", 2)]
+
+
+def test_a_message_without_an_id_or_timestamp_gets_them_on_every_save(tmp_path, monkeypatch):
+    make_request = _seed_book(tmp_path, monkeypatch)
+    writes = _trace_message_writes(monkeypatch)
+    for _ in range(2):
+        del writes[:]
+        result = asyncio.run(api_server.update_book(
+            make_request("PUT", "/api/books/book-1", {"messages": [{"content": "hello"}]}), "book-1"))
+        assert [w.split()[0].upper() for w in writes] == ["DELETE", "INSERT"]
+        (row,) = _message_rows()
+        assert row[0].startswith("msg-") and row[0].endswith("-0")
+        assert row[1:4] == ("assistant", "hello", result["updatedAt"])
+
+
+def test_a_book_save_with_a_repeated_message_id_fails_and_changes_nothing(tmp_path, monkeypatch):
+    import sqlite3
+    make_request = _seed_book(tmp_path, monkeypatch)
+    asyncio.run(api_server.update_book(make_request("PUT", "/api/books/book-1", {"messages": _CONVERSATION}), "book-1"))
+    stored, stamp = _message_rows(with_rowid=True), _book_stamp()
+
+    twice = _CONVERSATION + [_CONVERSATION[0]]
+    with pytest.raises(sqlite3.IntegrityError):
+        asyncio.run(api_server.update_book(make_request("PUT", "/api/books/book-1", {"messages": twice}), "book-1"))
+
+    assert _message_rows(with_rowid=True) == stored and _book_stamp() == stamp
+
+
 def test_init_db_adds_the_agent_column_to_an_existing_messages_table(tmp_path, monkeypatch):
     import sqlite3
     db_file = tmp_path / "metadata.db"
@@ -1786,6 +2084,172 @@ def test_anthropic_refusal_is_an_error_not_a_silent_turn():
     job = _anthropic_job(['data: {"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":1}}}',
                           'data: {"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":1}}'])
     assert job.status == "error" and "refusal" in (job.error or "")
+
+
+# ── Why a reply ended (agentic_chat_loop.md §0.10): recorded when it was not a normal end ──
+
+def _journal_records():
+    folder = server_generation.JOURNAL_DIR
+    out = []
+    for name in sorted(os.listdir(folder)):
+        with open(os.path.join(folder, name), encoding="utf-8") as fh:
+            out.extend(_json.loads(line) for line in fh)
+    return out
+
+
+def _anthropic_job_counted(lines):
+    """_anthropic_job, also returning how many requests went out."""
+    job = _new_job()
+    captured = []
+    _run_job(job, "anthropic", {"apiKey": "k", "model": "claude-sonnet-5-5", "baseUrl": "https://a/v1"},
+             [{"role": "user", "content": "hi"}], _FakeStreamResponse(lines=lines), captured)
+    return job, len(captured)
+
+
+@pytest.fixture
+def generation_log():
+    """The web_canvas.generation log lines a test produced. A handler on the logger itself: the app's
+    logging setup turns propagation off for "web_canvas", so pytest's caplog sees nothing there."""
+    import logging
+
+    class _Lines(logging.Handler):
+        def __init__(self):
+            super().__init__(logging.INFO)
+            self.lines = []
+
+        def emit(self, record):
+            self.lines.append(record.getMessage())
+
+        @property
+        def text(self):
+            return "\n".join(self.lines)
+    logger = logging.getLogger("web_canvas.generation")
+    handler, level = _Lines(), logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    yield handler
+    logger.removeHandler(handler)
+    logger.setLevel(level)
+
+
+_ANTHROPIC_START = 'data: {"type":"message_start","message":{"usage":{"input_tokens":30,"output_tokens":1}}}'
+
+
+def test_an_anthropic_refusal_after_output_fails_the_job_as_a_refusal_and_is_never_sent_again(generation_log):
+    job, sent = _anthropic_job_counted([
+        _ANTHROPIC_START,
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"好的。<canvas><p>新的正文"}}',
+        'data: {"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":24}}'])
+    assert job.status == "error" and job.error_kind == "refusal" and job.failed_after_output
+    assert job.error == "Anthropic ended the reply partway (stop_reason: refusal) after 18 characters."
+    # Not transient: the job's own retry loop never sends a declined request again.
+    assert sent == 1 and job.retries == 0
+    assert job.stop_reason == "refusal"
+    [record] = _journal_records()
+    assert record["stopReason"] == "refusal" and record["status"] == "error" and record["text"] == "好的。<canvas><p>新的正文"
+    log = generation_log.text
+    # The abnormal stop with its counts; the reply's text stays in the step journal, never the operator log.
+    assert "stop reason refusal" in log and "after 18 output chars" in log and "the text is in the step journal" in log
+    assert "新的正文" not in log and "好的。" not in log
+    assert "Generation job gen-test failed (refusal, after output)" in log
+
+
+def test_an_anthropic_refusal_after_a_tool_call_alone_is_a_refusal_too():
+    job, sent = _anthropic_job_counted([
+        _ANTHROPIC_START,
+        'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"update_document","input":{}}}',
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"html\\": \\"<p>x"}}',
+        'data: {"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":9}}'])
+    assert job.status == "error" and job.error_kind == "refusal" and sent == 1
+    assert job.error == "Anthropic ended the reply partway (stop_reason: refusal) after 0 characters and 1 tool call(s)."
+
+
+def test_an_anthropic_refusal_with_no_output_keeps_its_message_and_kind():
+    job, sent = _anthropic_job_counted([
+        _ANTHROPIC_START,
+        'data: {"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":1}}'])
+    assert job.status == "error" and job.error == "Anthropic declined to answer this request (stop_reason: refusal)."
+    assert job.error_kind == "fatal" and not job.failed_after_output and sent == 1
+    # Recorded all the same.
+    assert job.stop_reason == "refusal" and _journal_records()[0]["stopReason"] == "refusal"
+
+
+def test_an_anthropic_max_tokens_end_is_recorded_and_otherwise_unchanged(generation_log):
+    job, sent = _anthropic_job_counted([
+        _ANTHROPIC_START,
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"<canvas><p>新的"}}',
+        'data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":48}}'])
+    assert job.status == "done" and job.error_kind is None and job.buffer == "<canvas><p>新的" and sent == 1
+    assert job.stop_reason == "max_tokens"
+    assert _journal_records()[0]["stopReason"] == "max_tokens"
+    assert "stop reason max_tokens (max_tokens " in generation_log.text
+    assert "output 13 chars, cache 0/30 (0%), stop reason max_tokens" in generation_log.text  # the job's summary line
+
+
+def test_other_anthropic_stop_reasons_are_recorded_without_failing_the_job():
+    for reason in ("pause_turn", "model_context_window_exceeded", "something_new"):
+        server_generation.registry.clear()
+        job, _ = _anthropic_job_counted([
+            _ANTHROPIC_START,
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}',
+            'data: {"type":"message_delta","delta":{"stop_reason":"%s"},"usage":{"output_tokens":3}}' % reason])
+        assert job.status == "done" and job.stop_reason == reason
+    # A stream that closed without any stop reason says so.
+    job, _ = _anthropic_job_counted([_ANTHROPIC_START, 'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}'])
+    assert job.status == "done" and job.stop_reason == "missing"
+
+
+def test_a_normal_end_records_no_stop_reason(generation_log):
+    for reason in ("end_turn", "tool_use", "stop_sequence"):
+        job, _ = _anthropic_job_counted([
+            _ANTHROPIC_START,
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}',
+            'data: {"type":"message_delta","delta":{"stop_reason":"%s"},"usage":{"output_tokens":3}}' % reason])
+        assert job.status == "done" and job.stop_reason is None
+    assert all("stopReason" not in r for r in _journal_records())
+    assert "Job gen-test done" in generation_log.text and "stop reason" not in generation_log.text
+
+
+def test_chat_completions_finish_reasons_other_than_a_normal_end_are_recorded():
+    for reason, recorded in (("length", "length"), ("content_filter", "content_filter"), ("stop", None), ("tool_calls", None)):
+        job = _new_job()
+        _run_job(job, "ollama", {"apiKey": "x", "model": "llama3", "baseUrl": "http://localhost:11434/v1"},
+                 [{"role": "user", "content": "hi"}],
+                 _FakeStreamResponse(lines=['data: {"choices":[{"delta":{"content":"yo"}}]}',
+                                            'data: {"choices":[{"delta":{},"finish_reason":"%s"}]}' % reason, "data: [DONE]"]), [])
+        assert job.status == "done" and job.buffer == "yo" and job.stop_reason == recorded, reason
+
+
+def test_an_incomplete_responses_reply_records_why():
+    job = _new_job()
+    _run_job(job, "grok", {"apiKey": "k", "model": "grok-4.3", "baseUrl": "https://api.x.ai/v1"}, [{"role": "user", "content": "hi"}],
+             _FakeStreamResponse(lines=[
+                 'data: {"type":"response.output_text.delta","delta":"ok","output_index":0}',
+                 'data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":5,"output_tokens":7}}}']), [])
+    assert job.status == "done" and job.buffer == "ok" and job.stop_reason == "incomplete: max_output_tokens"
+    assert _journal_records()[0]["stopReason"] == "incomplete: max_output_tokens"
+    done = _new_job()
+    _run_job(done, "grok", {"apiKey": "k", "model": "grok-4.3", "baseUrl": "https://api.x.ai/v1"}, [{"role": "user", "content": "hi"}],
+             _FakeStreamResponse(lines=['data: {"type":"response.output_text.delta","delta":"ok","output_index":0}',
+                                        'data: {"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":7}}}']), [])
+    assert done.status == "done" and done.stop_reason is None
+
+
+def test_gemini_finish_reasons_other_than_stop_are_recorded():
+    config = {"apiKey": "k", "model": "gemini-3-flash", "baseUrl": "https://g/v1beta"}
+    job = _new_job()
+    _run_job(job, "gemini", config, [{"role": "user", "content": "hi"}],
+             _FakeStreamResponse(lines=['data: {"candidates":[{"content":{"parts":[{"text":"part"}]},"finishReason":"MAX_TOKENS"}]}']), [])
+    assert job.status == "done" and job.buffer == "part" and job.stop_reason == "MAX_TOKENS"
+    blocked = _new_job()
+    _run_job(blocked, "gemini", config, [{"role": "user", "content": "hi"}],
+             _FakeStreamResponse(lines=['data: {"candidates":[{"content":{"parts":[{"text":"x"}]},"finishReason":"SAFETY"}]}']), [])
+    assert blocked.status == "error" and blocked.error == "Content generation blocked or terminated abnormally: SAFETY"
+    assert blocked.stop_reason == "SAFETY"
+    normal = _new_job()
+    _run_job(normal, "gemini", config, [{"role": "user", "content": "hi"}],
+             _FakeStreamResponse(lines=['data: {"candidates":[{"content":{"parts":[{"text":"x"}]},"finishReason":"STOP"}]}']), [])
+    assert normal.status == "done" and normal.stop_reason is None
 
 
 def test_anthropic_error_inside_the_stream_fails_the_job():
@@ -2051,3 +2515,84 @@ def test_a_lone_surrogate_from_the_browser_is_replaced_before_the_provider_reque
     _run_job(job, "openai", {"apiKey": "sk", "model": "gpt-4o", "baseUrl": "https://llm.example.com/v1"},
              messages, _FakeStreamResponse(lines=['data: {"choices":[{"delta":{"content":"ok"}}]}', "data: [DONE]"]), captured)
     assert job.status == "done" and captured[0]["body"]["messages"][0]["content"][0] == {"type": "text", "text": "fire \ufffd"}
+
+
+def test_models_endpoint_lists_fireworks_deployments_then_chat_catalog_with_windows(_stub_models_auth):
+    with pytest.raises(HTTPException):
+        asyncio.run(server_generation.list_provider_models(_FakeRequest({"provider": "fireworks", "apiKey": "fw", "baseUrl": "https://llm.example.com/v1"})))
+    seen = []
+
+    class _Client:
+        def __init__(self, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, params=None, headers=None):
+            assert headers == {"Authorization": "Bearer fw"}
+            seen.append(url)
+            payload = {
+                "https://api.fireworks.ai/inference/v1/models": {"data": [
+                    {"id": "accounts/fireworks/models/kimi-k3", "supports_chat": True, "kind": "HF_BASE_MODEL", "context_length": 1048576},
+                    {"id": "accounts/fireworks/models/qwen3-embedding-8b", "supports_chat": True, "kind": "EMBEDDING_MODEL", "context_length": 40960},
+                    {"id": "accounts/fireworks/models/rune", "supports_chat": False, "kind": "HF_BASE_MODEL"},
+                    {"id": "accounts/fireworks/models/qwen3p8-max", "supports_chat": True, "kind": "HF_BASE_MODEL"}]},
+                "https://api.fireworks.ai/v1/accounts": {"accounts": [{"name": "accounts/example"}]},
+                "https://api.fireworks.ai/v1/accounts/example/deployments": {"deployments": [
+                    {"name": "accounts/example/deployments/abc123", "state": "READY"},
+                    {"name": "accounts/example/deployments/old", "state": "DELETED"}]},
+            }[url]
+
+            class _R:
+                def raise_for_status(self):
+                    pass
+
+                def json(self):
+                    return payload
+            return _R()
+    with patch.object(server_generation.httpx, "AsyncClient", _Client):
+        result = asyncio.run(server_generation.list_provider_models(
+            _FakeRequest({"provider": "fireworks", "apiKey": "fw", "baseUrl": "https://api.fireworks.ai/inference/v1"})))
+    assert result == {"models": ["accounts/example/deployments/abc123", "accounts/fireworks/models/kimi-k3", "accounts/fireworks/models/qwen3p8-max"],
+                      "contextWindows": {"accounts/fireworks/models/kimi-k3": 1048576}}
+
+
+def test_models_endpoint_says_partial_when_fireworks_deployments_cannot_be_listed(_stub_models_auth):
+    """A deployment's id is never in the catalog: a failed or refused deployments call must not look complete."""
+    catalog = {"data": [{"id": "accounts/fireworks/models/kimi-k3", "supports_chat": True}]}
+
+    def client_failing_with(failure):
+        class _Client:
+            def __init__(self, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def get(self, url, params=None, headers=None):
+                is_catalog = url.endswith("/inference/v1/models")
+
+                class _R:
+                    def raise_for_status(self):
+                        if not is_catalog and failure == "status":
+                            raise server_generation.httpx.HTTPStatusError("403", request=None, response=None)
+
+                    def json(self):
+                        return catalog if is_catalog else {"error": {"message": "forbidden"}}
+                if not is_catalog and failure == "network":
+                    raise server_generation.httpx.ConnectError("refused")
+                return _R()
+        return _Client
+
+    for failure in ("network", "status"):
+        with patch.object(server_generation.httpx, "AsyncClient", client_failing_with(failure)):
+            result = asyncio.run(server_generation.list_provider_models(
+                _FakeRequest({"provider": "fireworks", "apiKey": "fw", "baseUrl": "https://api.fireworks.ai/inference/v1"})))
+        assert result["models"] == ["accounts/fireworks/models/kimi-k3"] and result["partial"] is True, failure

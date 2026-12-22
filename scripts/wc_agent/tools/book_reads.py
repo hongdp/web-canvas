@@ -1,6 +1,6 @@
-"""Port of src/agent/tools/bookReads.ts — read, grep, list, open_chapter,
-delete_chapter (read_and_list.md: read and list replace read_chapter,
-analyze_book and list_chapters, which stay as aliases)."""
+"""read, grep, list, open_chapter, delete_chapter (read_and_list.md: read and
+list replace read_chapter, analyze_book and list_chapters, which stay as
+aliases). Formerly src/agent/tools/bookReads.ts, the name agentic_chat_loop.md uses."""
 import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -17,10 +17,38 @@ from wc_text.text import is_blank_content
 
 from ..registry import Tool
 from ..types import ToolContext, chapter_outline, result
-from .document_writes import _stored_content, forget_chapter, rename_chapter_tool, user_edited
+from .chapter_state import forget_chapter, remove_chapter, resolve_as_numbered, stored_content, user_edited
+from .document_writes import rename_chapter_tool
 
+#: The read caps of a run with no window given (and of a 200k-token prompt target: grok, older Claude).
 READ_CHAPTER_CAP = 20_000
 READ_CALL_CAP = 60_000
+#: One read of an attachment, whatever the model (attachments_and_web.md §1: never the file whole).
+ATTACHMENT_READ_CAP = 20_000
+#: The share of the model's prompt target one read call may fill, counted one character per token (CJK, the
+#: worst case), and the bounds of that cap (read_and_list.md §2a).
+READ_WINDOW_SHARE = 0.3
+MIN_READ_CALL_CAP = 8_000
+MAX_READ_CALL_CAP = 150_000
+#: A prompt target from this size up keeps at least the old caps: it is mostly a provider's fallback window
+#: (gpt-5.x and grok models missing from MODEL_CONTEXT_TOKENS resolve to 128k/131k) and read 60,000 before.
+OLD_CAPS_FROM_TOKENS = 128_000
+
+
+def read_caps(prompt_tokens: int) -> Tuple[int, int]:
+    """(call cap, chapter cap) in characters for a model whose prompt may use `prompt_tokens`.
+
+    Problem: one read returned at most 60,000 characters and 20,000 per chapter for every model, so a
+    1M-window model asking for six chapters got them read in batches outside the conversation (notes,
+    minutes of extra calls) while a 32k local model was handed more than its window. Root cause: fixed
+    caps. Fix: the caps follow the model's prompt target (the window, or its long-context price line).
+    """
+    if prompt_tokens <= 0:
+        return READ_CALL_CAP, READ_CHAPTER_CAP
+    call = max(MIN_READ_CALL_CAP, min(MAX_READ_CALL_CAP, int(prompt_tokens * READ_WINDOW_SHARE)))
+    if prompt_tokens >= OLD_CAPS_FROM_TOKENS:
+        call = max(call, READ_CALL_CAP)
+    return call, min(call, max(READ_CHAPTER_CAP, call // 3))
 SNIPPET_RADIUS = 60
 DEFAULT_SEARCH_RESULTS = 20
 MAX_SEARCH_RESULTS = 50
@@ -41,20 +69,27 @@ def accepted_html(ctx: ToolContext, doc_id: str) -> str:
     working = ctx.run.docs.get(doc_id)
     if working:
         return working.html
-    return strip_diff_markup(next((c["content"] for c in ctx.document.chapters() if c["id"] == doc_id), ""))
+    return strip_diff_markup(stored_content(ctx, doc_id))
+
+
+def accepted_html_of(ctx: ToolContext, doc_id: str, stored: str) -> str:
+    """accepted_html for a chapter whose stored content the caller already holds (no book listing)."""
+    working = ctx.run.docs.get(doc_id)
+    return working.html if working else strip_diff_markup(stored)
 
 
 _ATTACHMENT_REF = re.compile(r"^\s*(?:A|附件)\s*\d+\s*$", re.I)
 
 
-def resolve_ref(ref: Any, chapters: List[Dict[str, Any]], attachments: List[Dict[str, Any]]) -> Dict[str, Any]:
+def resolve_ref(ref: Any, chapters: List[Dict[str, Any]], attachments: List[Dict[str, Any]], ctx: Optional[ToolContext] = None) -> Dict[str, Any]:
     """A chapter or an attachment (docs/features/attachments_and_web.md §1): "A1" is an attachment,
     anything else a chapter first and an attachment's name second. {"chapter"}, {"attachment"} or {"error"}."""
     if attachments and _ATTACHMENT_REF.match(str(ref)):
         att = resolve_attachment_ref(ref, attachments)
         if att is not None:
             return {"attachment": att}
-    r = resolve_chapter(ref, chapters)
+    # A number means the book as the running reply saw it (resolve_as_numbered).
+    r = resolve_as_numbered(ref, ctx, chapters) if ctx is not None else resolve_chapter(ref, chapters)
     if not isinstance(r, str):
         return {"chapter": r}
     att = resolve_attachment_ref(ref, attachments) if attachments else None
@@ -78,7 +113,18 @@ def _chapter_refs(raw: Dict[str, Any]) -> List[Any]:
 # ── read_chapter ─────────────────────────────────────────────────────────────
 
 def _parse_ranges(raw: Any) -> Union[List[Optional[Dict[str, Any]]], str]:
-    """Port of parseRanges: "1,8,10-12" as several ranges; one range, or none, is a list of one."""
+    """A ¶ argument such as "1,8,10-12" as several ranges; one range, or none, is a list of one.
+
+    A list written as a string ("[70, 71, 72, 88]") is read as its comma-separated items, so
+    "[3, 10]" is ¶3 and ¶10, while a real two-number array, [3, 10], stays the range 3-10. Consecutive
+    single paragraphs are joined into one range: a live read sent thirteen numbers that way and was
+    refused three times ("not \"[70\""), and as thirteen parts it would have passed MAX_READ_PARTS.
+    An empty one ("[]") is refused like an empty array, not read as the whole chapter.
+    """
+    if isinstance(raw, str):
+        bracketed = re.fullmatch(r"\s*[\[［【(（]\s*(.*?)\s*[\]］】)）]\s*", raw, re.S)
+        if bracketed:
+            raw = bracketed.group(1) or []
     if isinstance(raw, str) and re.search(r"[,，、]", raw):
         parts: Optional[List[Any]] = [js_trim(p) for p in re.split(r"[,，、]", raw) if js_trim(p)]
     elif isinstance(raw, list) and len(raw) > 2:
@@ -93,6 +139,10 @@ def _parse_ranges(raw: Any) -> Union[List[Optional[Dict[str, Any]]], str]:
         r = _parse_range(part)
         if isinstance(r, str):
             return r
+        prev = out[-1] if out else None
+        if r is not None and prev is not None and prev["to"] is not None and r["from"] == prev["to"] + 1:
+            prev["to"] = r["to"]
+            continue
         out.append(r)
     return out
 
@@ -181,11 +231,10 @@ def _read_parse(raw: Optional[Dict[str, Any]]) -> Union[Dict[str, Any], str]:
 
 
 async def _fits_in_one_read(items: List[Dict[str, Any]], fmt: str, ctx: ToolContext) -> bool:
-    """Port of fitsInOneRead: measured without reading; a bad reference counts as fitting."""
+    """Whether the request fits in one read: measured without reading; a bad reference counts as fitting."""
     chapters = ctx.document.chapters()
     attachments = attachment_list(ctx)
-    resolved = [(item, resolve_ref(item["ref"], chapters, attachments)) for item in items]
-    await ctx.document.ensure_loaded(list(dict.fromkeys(r["chapter"]["id"] for _, r in resolved if "chapter" in r)))
+    resolved = [(item, resolve_ref(item["ref"], chapters, attachments, ctx)) for item in items]
     total = 0
     attachment_total = 0
     for item, r in resolved:
@@ -203,10 +252,10 @@ async def _fits_in_one_read(items: List[Dict[str, Any]], fmt: str, ctx: ToolCont
             to = min(span["to"] if span else (rng["to"] if rng and rng.get("to") is not None else len(paras)), len(paras))
             size = sum(len(paras[n - 1]) + 6 for n in range(start, to + 1))
             attachment_total += size
-        if size > READ_CHAPTER_CAP:
+        if size > (ATTACHMENT_READ_CAP if "attachment" in r else ctx.run.read_chapter_cap):
             return False
         total += size
-    return total <= READ_CALL_CAP and attachment_total <= ATTACHMENT_RUN_READ_CAP - ctx.run.attachment_chars
+    return total <= ctx.run.read_call_cap and attachment_total <= ATTACHMENT_RUN_READ_CAP - ctx.run.attachment_chars
 
 
 async def _read_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str, Any]) -> Dict[str, Any]:
@@ -231,7 +280,7 @@ async def _read_items(items: List[Dict[str, Any]], fmt: str, ctx: ToolContext) -
     resolved: List[Dict[str, Any]] = []
     errors: List[str] = []
     for item in items:
-        r = resolve_ref(item["ref"], chapters, attachments)
+        r = resolve_ref(item["ref"], chapters, attachments, ctx)
         if "error" in r:
             errors.append(r["error"])
             continue
@@ -244,11 +293,9 @@ async def _read_items(items: List[Dict[str, Any]], fmt: str, ctx: ToolContext) -
     if not resolved:
         return _fail("read", "\n".join(errors))
 
-    await ctx.document.ensure_loaded(list(dict.fromkeys(x["chapter"]["id"] for x in resolved if "chapter" in x)))
-
     parts: List[str] = []
     traces: List[str] = []
-    budget = READ_CALL_CAP
+    budget = ctx.run.read_call_cap
     skipped: List[str] = []
     for entry in resolved:
         rng = entry["range"]
@@ -277,7 +324,7 @@ async def _read_items(items: List[Dict[str, Any]], fmt: str, ctx: ToolContext) -
             if budget <= 0:
                 skipped.append(f'{att["ref"]}{f" ¶{start}" if rng else ""}')
                 continue
-            out = render_attachment_part(att, paras, start, rng["to"] if rng else None, min(READ_CHAPTER_CAP, budget, left))
+            out = render_attachment_part(att, paras, start, rng["to"] if rng else None, min(ATTACHMENT_READ_CAP, budget, left))
             if out["last"] < start:
                 # Not even its first paragraph fits in what the turn has left.
                 errors.append(attachment_budget_note(att["ref"], ctx.run.attachment_chars))
@@ -313,7 +360,7 @@ async def _read_items(items: List[Dict[str, Any]], fmt: str, ctx: ToolContext) -
             skipped.append(f"{cite_chapter(chapter)}{f' ¶{start}–{to}' if rng else ''}")
             continue
 
-        cap = min(READ_CHAPTER_CAP, budget)
+        cap = min(ctx.run.read_chapter_cap, budget)
         lines: List[str] = []
         used = 0
         last = start - 1
@@ -331,10 +378,10 @@ async def _read_items(items: List[Dict[str, Any]], fmt: str, ctx: ToolContext) -
         range_to = rng["to"] if rng and rng["to"] is not None else ""
         more = (f'\n[Stopped at ¶{last} to stay under {cap} characters. Continue with chapters=[{chapter["number"]}], paragraphs="{last + 1}-{range_to}", format="{fmt}".]'
                 if last < to else "")
-        stored = next((c["content"] for c in ctx.document.chapters() if c["id"] == chapter["id"]), "")
+        stored = stored_content(ctx, chapter["id"])
         pending = render_pending_changes(pending_changes(stored))
         # A text read hides formatting; a whole rewrite of this chapter needs its HTML (a live run with character cards as lists).
-        formatted = ("\n[This chapter has formatting a text read does not show (lists, emphasis, images…): to rewrite it whole, read it with format=\"html\" first; edit_paragraphs works from these ¶ numbers.]"
+        formatted = ("\n[This chapter has formatting a text read does not show (lists, emphasis, images, table markup…): to rewrite it whole, read it with format=\"html\" first; edit_paragraphs works from these ¶ numbers.]"
                      if fmt == "text" and not is_text_rewritable_html(html) else
                      "\n[Its [image] paragraphs are pictures: a rewrite may leave them out — they are put back where they stood — and must not write \"[image]\". "
                      "To see what a picture shows, call view_images with its ¶ numbers, when that tool is offered.]"
@@ -351,7 +398,7 @@ async def _read_items(items: List[Dict[str, Any]], fmt: str, ctx: ToolContext) -
             ctx.run.html_shown.add(chapter["id"])
             ctx.run.known.setdefault(chapter["id"], stored)
     if skipped:
-        parts.append(f"[Not returned — this call reached its {READ_CALL_CAP}-character limit: {', '.join(skipped)}. Ask for them in another call.]")
+        parts.append(f"[Not returned — this call reached its {ctx.run.read_call_cap}-character limit: {', '.join(skipped)}. Ask for them in another call.]")
     if errors:
         parts.append("\n".join(errors))
     # A read that returned nothing (¶60 of a 55-paragraph chapter) names its error, not an empty list.
@@ -364,12 +411,12 @@ read_tool = Tool(
     aliases=["read_chapter", "analyze_book"],
     description=(
         "Read chapters of the book, or attachments. Find chapters in the CHAPTER INDEX and pass their numbers. "
-        'Format "text" (default) returns numbered paragraphs ("¶12 …"), for reading content and consistency — an image is "[image]", on its own line or at the end of the paragraph that carries it (grep finds it by that word, and a replaced paragraph keeps its image); '
+        'Format "text" (default) returns numbered paragraphs ("¶12 …"), for reading content and consistency — an image is "[image]", on its own line or at the end of the paragraph that carries it (grep finds it by that word, and a replaced paragraph keeps its image); a table is one ¶, "[table]" followed by its rows as "| a | b |" lines; '
         '"html" returns the chapter\'s HTML without numbers, for SEARCH edits — not needed for edit_paragraphs, nor to rewrite a chapter of plain paragraphs whose whole text you have seen; '
         'its images are {{IMAGE_PLACEHOLDER_n}} tokens, and a token written into any chapter puts that picture there too (a copy — the original stays). '
         'Pass paragraphs (e.g. "40-60", or "81-" for the rest) to read only part of a chapter — after grep found a ¶ number, read around it instead of the whole chapter. '
         f'To look at several places at once, pass parts (up to {MAX_READ_PARTS}), e.g. [{{"chapter":"3","paragraphs":"10-16"}},{{"chapter":"8","paragraphs":"30-36"}}]: one call, one step. '
-        f"A long chapter comes back in parts of at most {READ_CHAPTER_CAP} characters, ending at a whole paragraph, with the range to continue from. "
+        "A long chapter comes back in parts, each ending at a whole paragraph, with the range to continue from. "
         "If no title tells you where something is, use grep. "
         'Attachments (A1, A2… in ATTACHMENTS) are read the same way: chapters=["A1"] with a paragraph range (¶ numbers, which grep reports; in a plain .txt a ¶ is a line), or with section (a heading such as "第三十章" — 第30章 is the same chapter — or a run, "第10–20章"). '
         "A turn reads at most 100,000 characters of attachments. "
@@ -433,7 +480,26 @@ def _grep_parse(raw: Optional[Dict[str, Any]]) -> Union[Dict[str, Any], str]:
             "maxResults": max(1, num(raw.get("max_results") if raw else None, DEFAULT_SEARCH_RESULTS, MAX_SEARCH_RESULTS))}
 
 
-def _search_pattern(pattern: str, scope: List[Dict[str, Any]], ctx: ToolContext, output: str, context: int, max_results: int, scoped: bool,
+def _searchable_chapters(ctx: ToolContext, chapters: List[Dict[str, Any]], book_now: List[Dict[str, Any]]) -> List[Tuple[Dict[str, Any], List[Tuple[int, str]]]]:
+    """Each chapter to search with its (¶ number, searchable text) pairs, read from `book_now`.
+
+    Problem: a grep with P patterns parsed every chapter P times and listed the whole book once per
+      chapter per pattern (a SQLite connection and a SELECT each on the server), all on the event loop:
+      15 patterns over 60 chapters measured 900 parses and 902 listings, 1.2 s.
+    Root cause: the search loop derived a chapter's paragraphs inside the per-pattern loop, through
+      accepted_html, which lists the book to find one chapter.
+    Fix: the paragraphs are derived once per call, from the one listing the call already made; every
+      pattern searches the same prepared text.
+    """
+    stored: Dict[str, str] = {}
+    for c in book_now:
+        stored.setdefault(c["id"], c["content"])
+    return [(chapter, [(para["number"], searchable_text(para))
+                       for para in chapter_paragraphs(accepted_html_of(ctx, chapter["id"], stored.get(chapter["id"], "")))])
+            for chapter in chapters]
+
+
+def _search_pattern(pattern: str, scope: List[Tuple[Dict[str, Any], List[Tuple[int, str]]]], output: str, context: int, max_results: int, scoped: bool,
                     attached: Optional[List[Any]] = None) -> Dict[str, Any]:
     regex, literal = _compile_pattern(pattern)
     hits: List[str] = []
@@ -455,10 +521,9 @@ def _search_pattern(pattern: str, scope: List[Dict[str, Any]], ctx: ToolContext,
         if count:
             per_chapter.append(f'{label} — {count} match{"" if count == 1 else "es"}')
             total += count
-    for chapter in scope:
+    for chapter, paragraphs in scope:
         count = 0
-        for para in chapter_paragraphs(accepted_html(ctx, chapter["id"])):
-            text = searchable_text(para)
+        for number, text in paragraphs:
             for m in regex.finditer(text):
                 if not m.group(0):
                     continue
@@ -467,7 +532,7 @@ def _search_pattern(pattern: str, scope: List[Dict[str, Any]], ctx: ToolContext,
                     start = max(0, m.start() - context)
                     end = min(len(text), m.end() + context)
                     snippet = re.sub(r"\s+", " ", text[start:end])
-                    hits.append(f'#{chapter["number"]} "{chapter["title"]}" ¶{para["number"]}: {"…" if start > 0 else ""}{snippet}{"…" if end < len(text) else ""}')
+                    hits.append(f'#{chapter["number"]} "{chapter["title"]}" ¶{number}: {"…" if start > 0 else ""}{snippet}{"…" if end < len(text) else ""}')
         title_hit = any(m.group(0) for m in regex.finditer(chapter["title"]))
         if count == 0 and title_hit:
             if output == "snippets" and len(hits) < max_results:
@@ -477,12 +542,16 @@ def _search_pattern(pattern: str, scope: List[Dict[str, Any]], ctx: ToolContext,
         elif count > 0:
             per_chapter.append(f'#{chapter["number"]} "{chapter["title"]}" — {count} match{"" if count == 1 else "es"}')
             total += count
-    scope_note = f" in {len(scope) + len(attached or [])} chapter(s)" if scoped else ""
+    # "2 match(es) in 2 chapter(s) in 2 chapter(s)" read as a stutter: the scope is
+    # said as what was searched, "in 2 of the 3 chapter(s) searched".
+    searched = len(scope) + len(attached or [])
+    scope_note = f" in the {searched} chapter(s) searched" if scoped else ""
     literal_note = " (not a valid regular expression; searched as plain text)" if literal else ""
     if total == 0:
         head = f"No matches for /{pattern}/{scope_note}{literal_note}."
     else:
-        head = f"{total} match(es) in {len(per_chapter)} chapter(s){scope_note}{literal_note}" + (f"; showing the first {len(hits)}" if output == "snippets" and total > len(hits) else "") + ":"
+        where = f"in {len(per_chapter)} of the {searched} chapter(s) searched" if scoped else f"in {len(per_chapter)} chapter(s)"
+        head = f"{total} match(es) {where}{literal_note}" + (f"; showing the first {len(hits)}" if output == "snippets" and total > len(hits) else "") + ":"
     return {"pattern": pattern, "head": head, "lines": per_chapter if output == "chapters" else hits, "total": total, "chapterCount": len(per_chapter)}
 
 
@@ -495,7 +564,7 @@ async def _grep_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str, 
         picked: List[Dict[str, Any]] = []
         known = attachment_list(ctx)
         for ref in refs:
-            r = resolve_ref(ref, all_chapters, known)
+            r = resolve_ref(ref, all_chapters, known, ctx)
             if "error" in r:
                 return _fail("grep", r["error"])
             if "attachment" in r:
@@ -504,27 +573,25 @@ async def _grep_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str, 
             elif not any(c["id"] == r["chapter"]["id"] for c in picked):
                 picked.append(scope[r["chapter"]["number"] - 1])
         scope = picked
-    await ctx.document.ensure_loaded([c["id"] for c in scope])
     attached = [(a, await ctx.attachments.paragraphs(a["id"])) for a in attachments_scope]
-    loaded_now = ctx.document.chapters()
-    unloaded = [c for c in scope if next((n for n in loaded_now if n["id"] == c["id"]), {}).get("loaded") is False]
-    searchable = [c for c in scope if c not in unloaded]
-    results = [_search_pattern(p, searchable, ctx, output, context, max_results, bool(refs), attached) for p in patterns]
+    # Listed again: reading the attachments may have waited, and the text searched is the book's as it is now.
+    prepared = _searchable_chapters(ctx, scope, ctx.document.chapters())
+    results = [_search_pattern(p, prepared, output, context, max_results, bool(refs), attached) for p in patterns]
 
-    skipped = [f"Not searched — their text could not be loaded: {', '.join(f'#{c['number']} \"{c['title']}\"' for c in unloaded)}."] if unloaded else []
+    skipped: List[str] = []
     extra = args.get("extra") or []
     if extra:
         skipped.append(f"Not searched — a call searches at most {MAX_GREP_PATTERNS} patterns, so these {len(extra)} were left out; "
                        f"send them in the next call: {', '.join('/' + x + '/' for x in extra)}")
     labels = [f"#{c['number']}" for c in scope] + [a["ref"] for a, _ in attached]
     where = "in the whole book" if not refs else (f"in {', '.join(labels)}" if len(labels) <= 4 else f"in {len(labels)} chapters")
-    not_loaded = (f" · {len(unloaded)} not loaded" if unloaded else "") + (f" · {len(extra)} patterns left for the next call" if extra else "")
+    left_over = f" · {len(extra)} patterns left for the next call" if extra else ""
     if len(results) == 1:
         r = results[0]
         across = f" in {r['chapterCount']} chapter(s)" if r["chapterCount"] > 1 or (not refs and r["chapterCount"]) else ""
         lines, cut = _fit_lines(r["lines"], GREP_OUTPUT_CAP - len(r["head"]))
         return result(True, "\n".join([r["head"], *lines, *cut, *skipped]),
-                      f"🔎 grep /{r['pattern']}/ {where} → {r['total']} match{'' if r['total'] == 1 else 'es'}{across}" + not_loaded)
+                      f"🔎 grep /{r['pattern']}/ {where} → {r['total']} match{'' if r['total'] == 1 else 'es'}{across}" + left_over)
     blocks: List[str] = []
     shown: List[Dict[str, Any]] = []
     used = 0
@@ -547,7 +614,7 @@ async def _grep_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str, 
     content = "\n\n".join(blocks + skipped)
     each = ", ".join("/" + r["pattern"] + "/ " + str(r["total"]) for r in shown)
     over = f" · {len(left)} not shown (size limit)" if left else ""
-    return result(True, content, f"🔎 grep {len(shown)} patterns {where} → {each} ({total} in all)" + not_loaded + over)
+    return result(True, content, f"🔎 grep {len(shown)} patterns {where} → {each} ({total} in all)" + left_over + over)
 
 
 def _fit_lines(lines: List[str], room: int) -> Tuple[List[str], List[str]]:
@@ -605,9 +672,9 @@ def _list_parse(raw: Optional[Dict[str, Any]]) -> Union[Dict[str, Any], str]:
 
 
 async def _list_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str, Any]) -> Dict[str, Any]:
-    """Port of list (read_and_list.md §3)."""
+    """The list tool (read_and_list.md §3)."""
     if "source" in args:
-        r = resolve_ref(args["source"], ctx.document.chapters(), attachment_list(ctx))
+        r = resolve_ref(args["source"], ctx.document.chapters(), attachment_list(ctx), ctx)
         if "error" in r:
             return _fail("list", r["error"])
         if "attachment" in r:
@@ -630,7 +697,6 @@ async def _list_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str, 
             return result(True, render_section_list(att, sections, args["from"], LIST_SECTION_LINES, extra),
                           f"📚 list {att['ref']} sections {first}–{last} of {len(sections)}" if sections else f"📚 list {att['ref']} (no sections)")
         chapter = r["chapter"]
-        await ctx.document.ensure_loaded([chapter["id"]])
         paras = chapter_paragraphs(accepted_html(ctx, chapter["id"]))
         heads = [p for p in paras if p["kind"] == "heading"]
         content = (f"=== {cite_chapter(chapter)} — {len(paras)} paragraphs ===\n" + "\n".join(f"¶{p['number']} # {p['text']}" for p in heads)
@@ -638,7 +704,7 @@ async def _list_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str, 
         return result(True, content, f"📚 list {cite_chapter(chapter)} headings")
     lines = []
     for i, c in enumerate(ctx.document.chapters()):
-        html = accepted_html(ctx, c["id"])
+        html = accepted_html_of(ctx, c["id"], c["content"])
         chars = len(html_to_plain_text(html))
         paras = len(chapter_paragraphs(html))
         marks = [m for m in [
@@ -680,14 +746,11 @@ list_tool = Tool(
     kind="read", parse=_list_parse, execute=_list_execute,
 )
 
-#: Kept for callers and tests that know the old name.
-list_chapters_tool = list_tool
-
 
 # ── open_chapter ─────────────────────────────────────────────────────────────
 
 async def _open_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str, Any]) -> Dict[str, Any]:
-    target = resolve_chapter(args["chapter"], ctx.document.chapters())
+    target = resolve_as_numbered(args["chapter"], ctx, ctx.document.chapters())
     if isinstance(target, str):
         return _fail("open_chapter", target)
     if ctx.selection.range() is not None and not ctx.run.selection_applied and target["id"] != ctx.document.open_id():
@@ -706,7 +769,7 @@ async def _open_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str, 
 
 open_chapter_tool = Tool(
     name="open_chapter",
-    description="ONLY to show a chapter to the user, when they ask to see it. Never call it to prepare a write or a read: every write names its chapter directly (`chapter`), and read_chapter reads any chapter. Opening a chapter changes nothing you can write or read.",
+    description="ONLY to show a chapter to the user, when they ask to see it. Never call it to prepare a write or a read: every write names its chapter directly (`chapter`), and read reads any chapter. Opening a chapter changes nothing you can write or read.",
     parameters={"type": "object", "properties": {"chapter": {"type": "string", "description": "Its number in the CHAPTER INDEX, or its exact title."}}, "required": ["chapter"]},
     kind="navigate", parse=lambda raw: {"chapter": raw["chapter"]} if raw and raw.get("chapter") is not None else "no chapter was named",
     execute=_open_execute,
@@ -715,29 +778,61 @@ open_chapter_tool = Tool(
 
 # ── delete_chapter ───────────────────────────────────────────────────────────
 
-def _ask_to_delete(ctx: ToolContext, target: Dict[str, Any], content: str) -> Dict[str, Any]:
-    """A chapter with text goes only on the user's confirmation (see deleteChapterTool in bookReads.ts)."""
-    if ctx.run.question:
-        return result(False, f"{cite_chapter(target)} was not deleted: the user is already being asked something this turn, and one question is asked at a time. Ask about this deletion after their answer.",
-                      f"🗑 delete {cite_chapter(target)} not asked — a question is already pending", retryable=False)
+def _deletion_entry(target: Dict[str, Any], content: str) -> Dict[str, Any]:
     chars = len(html_to_plain_text(content))
-    ctx.run.question = {
-        "question": f"Delete {cite_chapter(target)} ({chars:,} characters)?",
-        "options": [],
-        "confirm": {"action": "delete_chapter", "documentId": target["id"], "title": target["title"], "number": target["number"],
-                    "chars": chars, "contentHash": hash_content(content)},
-    }
-    return result(True, f"{cite_chapter(target)} has text, so the user is asked to confirm: they see Delete / Keep buttons, and this turn ends here. "
-                  "If they press Delete, the chapter is deleted before their answer reaches you and the chapters after it move up by one; otherwise it stays.",
-                  f"🗑 asked to delete {cite_chapter(target)}")
+    return {"documentId": target["id"], "title": target["title"], "number": target["number"],
+            "chars": chars, "contentHash": hash_content(content)}
 
 
-def _remove_chapter(ctx: ToolContext, doc_id: str) -> None:
-    ctx.document.remove(doc_id)
-    forget_chapter(ctx, doc_id)
-    ctx.run.created.discard(doc_id)
-    ctx.run.in_context.discard(doc_id)
-    ctx.run.touched.pop(doc_id, None)
+def _deletion_question(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """One Delete / Keep question for every chapter with text this reply deletes.
+
+    Problem: a turn that merged chapters deleted several of them in one reply; each chapter with text
+      was its own question, one question is asked at a time, so the second was refused and the user
+      pressed Delete once per chapter, a turn each.
+    Fix: the chapters a reply deletes are asked about together, in one question, and one Delete
+      deletes them all. The first chapter's fields stay at the top (a question stored before this
+      change has only those); `chapters` lists every one.
+    """
+    first = entries[0]
+    if len(entries) == 1:
+        text = f'Delete #{first["number"]} "{first["title"]}" ({first["chars"]:,} characters)?'
+    else:
+        listed = ", ".join(f'#{e["number"]} "{e["title"]}"' for e in entries)
+        text = f"Delete these {len(entries)} chapters: {listed}?"
+    confirm = {"action": "delete_chapter", **first}
+    if len(entries) > 1:
+        confirm["chapters"] = entries
+    return {"question": text, "options": [], "confirm": confirm}
+
+
+def _deletion_entries(confirm: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The chapters a deletion question asks about (one, in a question with no `chapters`)."""
+    return list(confirm.get("chapters") or [{k: v for k, v in confirm.items() if k != "action"}])
+
+
+def _ask_to_delete(ctx: ToolContext, targets: List[Tuple[Dict[str, Any], str]]) -> Dict[str, Any]:
+    """Chapters with text go only on the user's confirmation, all of a reply's in one question."""
+    pending = ctx.run.question
+    asking_deletion = bool(pending and (pending.get("confirm") or {}).get("action") == "delete_chapter")
+    if pending and not asking_deletion:
+        names = ", ".join(cite_chapter(t) for t, _ in targets)
+        return result(False, f"{names} was not deleted: the user is already being asked something this turn, and one question is asked at a time. Ask about this deletion after their answer.",
+                      f"🗑 delete {names} not asked — a question is already pending", retryable=False)
+    entries = _deletion_entries(pending["confirm"]) if asking_deletion else []
+    known = {e["documentId"] for e in entries}
+    entries += [_deletion_entry(t, content) for t, content in targets if t["id"] not in known]
+    # Numbers as the book stands now: a call between two asks may have deleted an empty chapter
+    # ahead of one asked about earlier, which then shows (and sorts) by a number it no longer has.
+    position = {c["id"]: i + 1 for i, c in enumerate(ctx.document.chapters())}
+    entries = sorted(({**e, "number": position.get(e["documentId"], e["number"])} for e in entries), key=lambda e: e["number"])
+    ctx.run.question = _deletion_question(entries)
+    names = ", ".join(cite_chapter(t) for t, _ in targets)
+    together = (f" It is asked together with the other {len(entries) - len(targets)} chapter(s) this reply deletes: one Delete / Keep for all {len(entries)}."
+                if len(entries) > len(targets) else "")
+    return result(True, f"{names} {'has' if len(targets) == 1 else 'have'} text, so the user is asked to confirm: they see Delete / Keep buttons, and this turn ends here.{together} "
+                  "If they press Delete, the chapters are deleted before their answer reaches you and the chapters after them move up; otherwise they stay.",
+                  f"🗑 asked to delete {names}")
 
 
 def _moved_up_note(number: int, total_before: int) -> str:
@@ -746,60 +841,117 @@ def _moved_up_note(number: int, total_before: int) -> str:
             if after > 0 else "")
 
 
-async def settle_deletion(ctx: ToolContext, confirm: Dict[str, Any], confirmed: bool) -> str:
-    """The answer to a deletion question, for the model: deleted (Delete pressed, text unchanged since asked) or why not."""
+async def _settle_one(ctx: ToolContext, entry: Dict[str, Any], confirmed: bool) -> Tuple[str, Optional[int]]:
+    """One chapter of a confirmed deletion: what happened, and its number if it was deleted."""
     chapters = ctx.document.chapters()
-    index = next((i for i, c in enumerate(chapters) if c["id"] == confirm["documentId"]), -1)
-    cited = f'"{confirm["title"]}"'
+    index = next((i for i, c in enumerate(chapters) if c["id"] == entry["documentId"]), -1)
+    cited = f'"{entry["title"]}"'
     if index == -1:
-        return f"{cited} is no longer in the book."
+        return f"{cited} is no longer in the book.", None
     current = {**chapters[index], "number": index + 1}
     if not confirmed:
-        return f"{cite_chapter(current)} was not deleted."
-    await ctx.document.ensure_loaded([current["id"]])
+        return f"{cite_chapter(current)} was not deleted.", None
     now = next((c for c in ctx.document.chapters() if c["id"] == current["id"]), None)
-    if not now or now.get("loaded") is False or hash_content(now["content"]) != confirm["contentHash"]:
-        return f"{cite_chapter(current)} was NOT deleted: it changed after the question was asked. Ask again if it should still go."
+    if not now or hash_content(now["content"]) != entry["contentHash"]:
+        return f"{cite_chapter(current)} was NOT deleted: it changed after the question was asked. Ask again if it should still go.", None
     if len(chapters) <= 1 or (current["id"] == ctx.document.start_id and ctx.selection.original_text()):
-        return f"{cite_chapter(current)} was not deleted."
-    _remove_chapter(ctx, current["id"])
-    return f"{cite_chapter(current)} was deleted, as the user confirmed." + _moved_up_note(current["number"], len(chapters))
+        return f"{cite_chapter(current)} was not deleted.", None
+    remove_chapter(ctx, current["id"])
+    return f"{cite_chapter(current)} was deleted, as the user confirmed.", current["number"]
+
+
+async def settle_deletion(ctx: ToolContext, confirm: Dict[str, Any], confirmed: bool) -> str:
+    """The answer to a deletion question, for the model: each chapter deleted (Delete pressed, text unchanged since asked) or why not."""
+    entries = _deletion_entries(confirm)
+    total_before = len(ctx.document.chapters())
+    # Last chapter first, so each one's number is still the one the model knows when it goes.
+    settled = [(entry, *await _settle_one(ctx, entry, confirmed)) for entry in sorted(entries, key=lambda e: -int(e.get("number") or 0))]
+    settled.reverse()
+    deleted = [number for _, _, number in settled if number is not None]
+    lines = [line for _, line, _ in settled]
+    if len(deleted) == 1:
+        at = next(i for i, (_, _, number) in enumerate(settled) if number is not None)
+        lines[at] += _moved_up_note(deleted[0], total_before)
+    elif deleted:
+        lines.append(f"{len(deleted)} chapters were deleted, and the chapters after each moved up. The CHAPTER INDEX in your request still shows the old numbers.")
+    return " ".join(lines)
 
 
 async def _delete_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str, Any]) -> Dict[str, Any]:
     chapters = ctx.document.chapters()
-    target = resolve_chapter(args["chapter"], chapters)
-    if isinstance(target, str):
-        return _fail("delete_chapter", target)
+    targets: List[Dict[str, Any]] = []
+    for ref in args["chapters"]:
+        target = resolve_as_numbered(ref, ctx, chapters)
+        if isinstance(target, str):
+            return _fail("delete_chapter", target)
+        if all(t["id"] != target["id"] for t in targets):
+            targets.append(target)
+    names = ", ".join(cite_chapter(t) for t in targets)
 
     def refuse(content: str, why: str) -> Dict[str, Any]:
-        return result(False, content, f"🗑 delete {cite_chapter(target)} refused — {why}", retryable=False)
-    if len(chapters) <= 1:
-        return refuse("It is the only chapter of the book.", "the only chapter")
+        return result(False, content, f"🗑 delete {names} refused — {why}", retryable=False)
+    if len(targets) >= len(chapters):
+        return refuse("That is every chapter of the book; a book keeps at least one." if len(targets) > 1 else "It is the only chapter of the book.",
+                      "every chapter" if len(targets) > 1 else "the only chapter")
     # The start chapter is asked about like any other (the deletion lands at the answer,
-    # settle_deletion); only a selection turn's chapter is off limits (see bookReads.ts).
-    if target["id"] == ctx.document.start_id:
-        if ctx.selection.original_text():
-            return refuse(f"{cite_chapter(target)} holds the selection this turn rewrites; it cannot be deleted during the turn.", "it holds the selection")
-        return _ask_to_delete(ctx, target, _stored_content(ctx, target["id"]))
-    own = target["id"] in ctx.run.created and not user_edited(ctx, target["id"])
-    if not own:
-        await ctx.document.ensure_loaded([target["id"]])
-        now = next((c for c in ctx.document.chapters() if c["id"] == target["id"]), None)
-        if not now or now.get("loaded") is False:
-            return refuse(f"{cite_chapter(target)} could not be loaded, so it is not known to be empty. It was not deleted.", "not loaded")
-        if not is_blank_content(now["content"]):
-            return _ask_to_delete(ctx, target, now["content"])
-    _remove_chapter(ctx, target["id"])
-    return result(True, f"Deleted {cite_chapter(target)}." + _moved_up_note(target["number"], len(chapters)), f"🗑 deleted {cite_chapter(target)}")
+    # settle_deletion); only a selection turn's chapter is off limits.
+    start = next((t for t in targets if t["id"] == ctx.document.start_id), None)
+    if start and ctx.selection.original_text():
+        return refuse(f"{cite_chapter(start)} holds the selection this turn rewrites; it cannot be deleted during the turn.", "it holds the selection")
+    ask: List[Tuple[Dict[str, Any], str]] = []
+    now_gone: List[Dict[str, Any]] = []
+    for target in targets:
+        if target["id"] == ctx.document.start_id:
+            ask.append((target, stored_content(ctx, target["id"])))
+            continue
+        own = target["id"] in ctx.run.created and not user_edited(ctx, target["id"])
+        if not own:
+            now = next((c for c in ctx.document.chapters() if c["id"] == target["id"]), None)
+            if not now:
+                return refuse(f"{cite_chapter(target)} could not be loaded, so it is not known to be empty. Nothing was deleted.", "not loaded")
+            if not is_blank_content(now["content"]):
+                ask.append((target, now["content"]))
+                continue
+        now_gone.append(target)
+    # Empty and own chapters go now, last first so the numbers above stay right.
+    for target in sorted(now_gone, key=lambda t: -t["number"]):
+        remove_chapter(ctx, target["id"])
+    parts: List[str] = []
+    if now_gone:
+        parts.append("Deleted " + ", ".join(cite_chapter(t) for t in now_gone) + "."
+                     + (_moved_up_note(now_gone[0]["number"], len(chapters)) if len(now_gone) == 1 else
+                        " The chapters after them moved up; the CHAPTER INDEX in your request still shows the old numbers."))
+    if ask:
+        # Ask with the numbers the chapters have now, after the ones deleted above.
+        current = ctx.document.chapters()
+        renumbered = [({**t, "number": next((i + 1 for i, c in enumerate(current) if c["id"] == t["id"]), t["number"])}, content) for t, content in ask]
+        asked = _ask_to_delete(ctx, renumbered)
+        if not parts:
+            return asked
+        return result(asked["ok"], " ".join([*parts, asked["content"]]), f"🗑 deleted {', '.join(cite_chapter(t) for t in now_gone)}; {asked['trace'].removeprefix('🗑 ')}")
+    return result(True, parts[0], f"🗑 deleted {names}")
+
+
+def _delete_parse(raw: Optional[Dict[str, Any]]) -> Union[Dict[str, Any], str]:
+    if not raw:
+        return "no chapter was named"
+    many = raw.get("chapters")
+    refs = [c for c in many if c is not None and js_trim(str(c))] if isinstance(many, list) else []
+    if raw.get("chapter") is not None and js_trim(str(raw["chapter"])):
+        refs.insert(0, raw["chapter"])
+    return {"chapters": refs} if refs else "no chapter was named"
 
 
 delete_chapter_tool = Tool(
     name="delete_chapter",
-    description=("Delete a chapter. One you created in this turn, or an empty one, is deleted at once. A chapter with text is deleted only if the user confirms: the call shows them Delete / Keep buttons and ends this turn, and their answer tells you what happened — do not also ask with ask_user, and never empty a chapter to get around this. "
+    description=("Delete chapters — one (chapter) or several at once (chapters). One you created in this turn, or an empty one, is deleted at once. A chapter with text is deleted only if the user confirms: "
+                 "every chapter with text this reply deletes is put to them in ONE question with Delete / Keep buttons, the turn ends there, and their answer tells you what happened — do not also ask with ask_user, and never empty a chapter to get around this. "
                  "Deleting renumbers the chapters after it. It runs after every other call of the same reply, so number those calls from the CHAPTER INDEX as you see it."),
-    parameters={"type": "object", "properties": {"chapter": {"type": "string", "description": "Its number in the CHAPTER INDEX, or its exact title."}}, "required": ["chapter"]},
-    kind="write", run_last=True, renumbers=True, parse=lambda raw: {"chapter": raw["chapter"]} if raw and raw.get("chapter") is not None else "no chapter was named",
+    parameters={"type": "object", "properties": {
+        "chapter": {"type": "string", "description": "Its number in the CHAPTER INDEX, or its exact title."},
+        "chapters": {"type": "array", "items": {"type": "string"}, "description": "Instead of chapter: several chapters to delete together (numbers from the CHAPTER INDEX, or titles)."},
+    }, "required": []},
+    kind="write", run_last=True, renumbers=True, parse=_delete_parse,
     execute=_delete_execute,
 )
 

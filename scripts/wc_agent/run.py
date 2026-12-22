@@ -1,10 +1,10 @@
-"""Port of src/agent/run.ts — one turn as a run of steps, as an async loop.
+"""One turn as a run of steps, as an async loop (formerly src/agent/run.ts,
+the name agentic_chat_loop.md uses).
 
-The client's controller is callback-driven (a step completes inside the
-transport's onDone). On the server a step is awaited, so the controller is a
-loop: `start()` runs steps until the run ends, `pause()`/`resume()` stop and
-continue it between steps (backend_authority.md "Runaway runs"), and
-`snapshot()`/`restore()` carry it across an API restart.
+A step is awaited, so the controller is a loop: `start()` runs steps until
+the run ends, `pause()`/`resume()` stop and continue it between steps
+(backend_authority.md "Runaway runs"), and `snapshot()`/`restore()` carry it
+across an API restart.
 """
 import inspect
 import logging
@@ -24,7 +24,7 @@ from wc_text.tool_call_stream import call_signature
 
 from .registry import Tool, ToolRegistry
 from .tools.book_reads import settle_deletion
-from .types import ToolContext, seen_chapters, urls_in_text, writes_so_far
+from .types import ToolContext, restore_seen, seen_chapters, urls_in_text, writes_so_far
 
 UNKNOWN_TOOL_KIND = "read"
 logger = logging.getLogger("web_canvas.runs")
@@ -66,7 +66,7 @@ def offered_tools_for(registry: ToolRegistry, ctx: ToolContext, write_protocol: 
 
 
 def _with_carried_plan(messages: List[Dict[str, Any]], ctx: ToolContext, carried: Optional[List[Dict[str, str]]]) -> List[Dict[str, Any]]:
-    """Port of withCarriedPlan (run.ts): the previous turn's unfinished plan becomes the run's, said on the last user message."""
+    """The previous turn's unfinished plan becomes the run's, said on the last user message."""
     if not carried or not unfinished_plan_items(carried):
         return messages
     ctx.run.plan = [dict(i) for i in carried]
@@ -82,7 +82,7 @@ def _with_carried_plan(messages: List[Dict[str, Any]], ctx: ToolContext, carried
 class AgentRun:
     def __init__(self, *, registry: ToolRegistry, ctx: ToolContext, write_protocol: str,
                  driver: Callable[[List[Dict[str, Any]], int, bool], Awaitable[StepOutput]], observer: Any,
-                 budgets: Dict[str, Any], policy: Dict[str, Any], can_continue: bool, initial_messages: List[Dict[str, Any]],
+                 budgets: Dict[str, Any], policy: Dict[str, Any], initial_messages: List[Dict[str, Any]],
                  agent_tools: bool = True, guard: Optional[Callable[["AgentRun"], Optional[Dict[str, Any]]]] = None,
                  long_reasoning_tokens: int = 0, reminders: Optional[Callable[["AgentRun"], List[str]]] = None,
                  prompt_token_limit: int = 0, carried_plan: Optional[List[Dict[str, str]]] = None) -> None:
@@ -93,7 +93,6 @@ class AgentRun:
         self.observer = observer
         self.budgets = budgets
         self.policy = policy
-        self.can_continue = can_continue
         self.agent_tools = agent_tools
         self.guard = guard
         self.long_reasoning_tokens = long_reasoning_tokens
@@ -117,7 +116,7 @@ class AgentRun:
         self.lookup_nudged = False
         #: Messages the user sent while the run was working; the next step carries them (steer).
         self.pending_steers: List[str] = []
-        #: The chat message ids of the pending steers, for the timeline mark (see run.ts takeSteer).
+        #: The chat message ids of the pending steers, for the timeline mark (see _take_steer).
         self.pending_steer_ids: List[str] = []
         self.messages: List[Dict[str, Any]] = _with_carried_plan(list(initial_messages), ctx, carried_plan)
         #: Where this turn's own messages start (its final user message): the transcript is from here (cache_continuity.md §3.1).
@@ -135,7 +134,10 @@ class AgentRun:
         self.stray = 0
         self.wrote = False
         self.step_dropped = 0
-        self.effects: Dict[str, Any] = {"canvasIssue": None, "failedEdits": 0, "reinsertedImages": 0, "selectionGone": False, "producedNothing": False}
+        self.effects: Dict[str, Any] = {"canvasIssue": None, "canvasIssueAfterWrites": False, "failedEdits": 0, "reinsertedImages": 0,
+                                        "selectionGone": False, "producedNothing": False}
+        # The step whose result last reported a cut-off or abbreviated rewrite (effects.canvasIssue).
+        self.canvas_issue_step = 0
         self.usage: Dict[str, int] = {"promptTokens": 0, "completionTokens": 0, "cachedPromptTokens": 0}
         # Per step: the calls it made and what they returned, for the pause guard.
         self.step_log: List[Dict[str, Any]] = []
@@ -145,11 +147,15 @@ class AgentRun:
         self._offered: Optional[List[Tool]] = None
         self._next: Optional[Dict[str, Any]] = None
         ctx.run.write_protocol = write_protocol
-        ctx.run.continues_after_writes = policy["continueAfterWrites"]
 
     # ── driving ──────────────────────────────────────────────────────────────
+    def _queue_next(self, final: Optional[bool] = None) -> None:
+        """Queue the next step with the messages as they stand. `final`, unless given, is whether the step budget leaves only this one."""
+        self._next = {"messages": self.messages, "step": self.steps_taken,
+                      "final": steps_left(self.budgets, self.steps_taken) == 1 if final is None else final}
+
     async def start(self) -> None:
-        self._next = {"messages": self.messages, "step": self.steps_taken, "final": steps_left(self.budgets, self.steps_taken) == 1}
+        self._queue_next()
         await self._loop()
 
     async def resume(self) -> None:
@@ -172,7 +178,7 @@ class AgentRun:
         if question.get("confirm"):
             content += "\n\n" + await settle_deletion(self.ctx, question["confirm"], confirmed)
         self.messages = [*self.messages, {"role": "user", "content": content}]
-        self._next = {"messages": self.messages, "step": self.steps_taken, "final": steps_left(self.budgets, self.steps_taken) == 1}
+        self._queue_next()
         await self.resume()
 
     def cancel(self) -> None:
@@ -183,11 +189,13 @@ class AgentRun:
         """A step is waiting to be sent (a resume continues with it)."""
         return self._next is not None
 
-    def steer(self, text: str, message_id: Optional[str] = None) -> None:
-        """A message the user sent mid-turn: appended as a user message once the step in flight has finished."""
+    def steer(self, text: str, message_id: Optional[str] = None, from_choice: bool = False) -> None:
+        """A message the user sent mid-turn: appended as a user message once the step in flight has finished.
+        `from_choice`: a clicked ask_user choice, the model's text: its links are not ones the user wrote."""
         if js_trim(text):
             self.pending_steers.append(text)
-            self.ctx.run.user_urls.extend(u for u in urls_in_text(text) if u not in self.ctx.run.user_urls)
+            if not from_choice:
+                self.ctx.run.user_urls.extend(u for u in urls_in_text(text) if u not in self.ctx.run.user_urls)
             if message_id:
                 self.pending_steer_ids.append(message_id)
 
@@ -252,23 +260,40 @@ class AgentRun:
             return
 
         self.ctx.run.step = self.steps_taken - 1
-        # Deletions after everything, renames included: they renumber the chapters after them.
-        last = lambda inv: bool((self.registry.get(inv["name"]) or Tool("", "", {}, "read", None)).run_last)  # noqa: E731
-        renumbers = lambda inv: bool((self.registry.get(inv["name"]) or Tool("", "", {}, "read", None)).renumbers)  # noqa: E731
-        writes = [inv for inv in collected["invocations"] if self._kind_of(inv) == "write" and not last(inv)]
+        # Look-ups first, then the writes, then the calls that run last — deletions after everything,
+        # renames included: they renumber the chapters after them.
+        lookups: List[Dict[str, Any]] = []
+        writes: List[Dict[str, Any]] = []
+        late: List[Dict[str, Any]] = []
+        renumbering: List[Dict[str, Any]] = []
+        for inv in collected["invocations"]:
+            tool = self.registry.get(inv["name"])
+            if tool is not None and tool.run_last:
+                (renumbering if tool.renumbers else late).append(inv)
+            elif (tool.kind if tool else UNKNOWN_TOOL_KIND) == "write":
+                writes.append(inv)
+            else:
+                lookups.append(inv)
         planned = plan_writes(writes)
-        to_run = ([inv for inv in collected["invocations"] if self._kind_of(inv) != "write" and not last(inv)]
-                  + planned["run"] + [inv for inv in collected["invocations"] if last(inv) and not renumbers(inv)]
-                  + [inv for inv in collected["invocations"] if last(inv) and renumbers(inv)])
+        to_run = lookups + planned["run"] + late + renumbering
         self.stray += collected["strayMarkup"] + planned["dropped"]
         self.step_dropped = collected["strayMarkup"] + planned["dropped"]
         if js_trim(collected["chatText"]):
             self.chat_texts.append(js_trim(collected["chatText"]))
             self.timeline.append({"type": "text", "text": js_trim(collected["chatText"])})
 
+        # Problem: deletions run last and one by one, so after delete_chapter("3") took an empty #3
+        #   away, delete_chapter("5") in the same reply named the old #6 — deleted unasked when that
+        #   one was empty or new this turn (review of PR 177).
+        # Fix: the numbers of a reply mean the chapters as the reply saw them; renumbering calls read
+        #   them against this snapshot (chapter_state.resolve_as_numbered).
+        self.ctx.run.reply_numbering = [c["id"] for c in self.ctx.document.chapters()]
         results = []
-        for inv in to_run:
-            results.append(await self._invoke(inv))
+        try:
+            for inv in to_run:
+                results.append(await self._invoke(inv))
+        finally:
+            self.ctx.run.reply_numbering = None
         await self._after_execute(out, to_run, results)
 
     def _kind_of(self, inv: Dict[str, Any]) -> str:
@@ -287,17 +312,14 @@ class AgentRun:
             return {"ok": False, "content": f"{inv['name']} failed: {e}", "trace": f"⚠️ {inv['name']} failed"}
 
     async def _handle_protocol_failure(self, failure: str, out: StepOutput, collected: Dict[str, Any]) -> None:
-        can_correct = (self.can_continue and not self.cancelled and self.corrective_used < self.budgets["maxCorrective"]
+        can_correct = (not self.cancelled and self.corrective_used < self.budgets["maxCorrective"]
                        and steps_left(self.budgets, self.steps_taken) > 0)
         if can_correct:
             self.corrective_used += 1
             await _maybe_await(self.observer.on_corrective(failure, self.corrective_used, self.budgets["maxCorrective"]))
-            reply: Dict[str, Any] = {"role": "assistant", "content": out.text}
-            if out.response_items:
-                reply["responseItems"] = out.response_items
-            self.messages = [*self.messages, reply, {"role": "user", "content": NO_ACTION_RETRY_INSTRUCTION}]
+            self.messages = [*self.messages, self._bare_reply(out), {"role": "user", "content": NO_ACTION_RETRY_INSTRUCTION}]
             self.step_log.append({"calls": [], "results": [], "wrote": False, "failure": failure})
-            self._next = {"messages": self.messages, "step": self.steps_taken, "final": steps_left(self.budgets, self.steps_taken) == 1}
+            self._queue_next()
             return
         if js_trim(collected["chatText"]):
             self.chat_texts.append(js_trim(collected["chatText"]))
@@ -306,8 +328,8 @@ class AgentRun:
         self._final_messages = [self._reply_of(out)]
         await self.finish({
             "failedUpdate": failure,
-            "exhaustedCorrective": self.can_continue,
-            "unretriableFailedUpdate": (not self.can_continue) and failure in ("malformed", "claimed"),
+            "exhaustedCorrective": True,
+            "unretriableFailedUpdate": False,
             "endReason": "cancelled" if self.cancelled else "protocol_failure",
         })
 
@@ -318,7 +340,7 @@ class AgentRun:
         wrote_now = any(e["kind"] == "write" and e["result"]["ok"] for e in executed)
         if wrote_now:
             self.wrote = True
-            # Failures in a row, not per turn (run.ts afterExecute).
+            # Failures in a row, not per turn.
             self.corrective_used = 0
         for e in executed:
             self.trace.append(e["result"]["trace"])
@@ -340,30 +362,42 @@ class AgentRun:
 
         decision = decide_after_step({"executed": executed, "stepsTaken": self.steps_taken, "correctiveUsed": self.corrective_used,
                                       "budgets": self.budgets, "policy": self.policy})
-        continuing = decision["action"] == "continue" and self.can_continue and not self.cancelled
+        continuing = decision["action"] == "continue" and not self.cancelled
         handed_back = continuing and decision.get("corrective")
         for e in executed:
             eff = e["result"].get("effects")
             if not eff:
                 continue
-            if eff.get("canvasIssue") and not self.effects["canvasIssue"]:
-                self.effects["canvasIssue"] = eff["canvasIssue"]
+            if eff.get("canvasIssue"):
+                if not self.effects["canvasIssue"]:
+                    self.effects["canvasIssue"] = eff["canvasIssue"]
+                self.canvas_issue_step = self.steps_taken
             self.effects["reinsertedImages"] += eff.get("reinsertedImages") or 0
             self.effects["selectionGone"] = self.effects["selectionGone"] or bool(eff.get("selectionGone"))
             if handed_back and e["result"].get("retryable", not e["result"]["ok"]):
                 continue
             self.effects["failedEdits"] += eff.get("failedEdits") or 0
             self.effects["producedNothing"] = self.effects["producedNothing"] or bool(eff.get("producedNothing"))
-        # A cut-off rewrite the model then did in parts is not a cut-off turn (see run.ts).
-        if self.effects["canvasIssue"] and any(c["kind"] == "write" and c["result"]["ok"] and not (c["result"].get("effects") or {}).get("canvasIssue") for c in executed):
+        # A cut-off rewrite the model then did in parts is not a cut-off turn.
+        # Problem: a write that landed in the SAME reply as the cut-off one (another chapter's edit
+        #   beside a cut-off selection rewrite) cleared the cut-off note, so the bubble did not say the
+        #   rewrite was left out; and a note that stayed said the document was unchanged although an
+        #   earlier step of the turn (or that same reply) had written.
+        # Root Cause: any ok write of the step counted as the redo, and the note had no way to know
+        #   about the turn's other writes.
+        # Fix: only an ok write in a LATER step than the last cut-off clears it (canvas_issue_step),
+        #   and canvasIssueAfterWrites tells the note that the turn's other changes were kept.
+        if (self.effects["canvasIssue"] and self.canvas_issue_step < self.steps_taken
+                and any(c["kind"] == "write" and c["result"]["ok"] and not (c["result"].get("effects") or {}).get("canvasIssue") for c in executed)):
             self.effects["canvasIssue"] = None
+        self.effects["canvasIssueAfterWrites"] = bool(self.effects["canvasIssue"]) and self.wrote
 
         # The model asked the user something: the results are appended so the
         # call is answered, then the run waits for the answer (resume_with_answer).
         if self.ctx.run.question and not self.cancelled:
             self.last_results_start = len(self.messages)
             self.messages = [*self.messages, *self._result_messages(out, ran, results)]
-            self._next = {"messages": self.messages, "step": self.steps_taken, "final": steps_left(self.budgets, self.steps_taken) == 1}
+            self._queue_next()
             self.paused = {"reason": "question", **self.ctx.run.question}
             await _maybe_await(self.observer.on_asked(self.ctx.run.question, self.progress()))
             return
@@ -372,7 +406,7 @@ class AgentRun:
         # an HTML read that no edit followed: the model is reminded and
         # continues (a bounded number of times).
         unfinished = unfinished_plan_items(self.ctx.run.plan)
-        may_nudge = (decision["action"] == "end" and decision["reason"] == "answered" and self.can_continue and not self.cancelled
+        may_nudge = (decision["action"] == "end" and decision["reason"] == "answered" and not self.cancelled
                      and steps_left(self.budgets, self.steps_taken) > 0)
         nudge = None
         if may_nudge and unfinished and self.plan_nudges < PLAN_NUDGE_BUDGET:
@@ -387,15 +421,12 @@ class AgentRun:
             nudge = unbacked_claim_nudge({"writes": writes_so_far(self.ctx.run), "reads": len(self.ctx.run.read_ids), "planLeft": len(unfinished)})
         # A message the user sent meanwhile rides with the nudge, or on its own
         # keeps a turn going that would have ended with this reply.
-        steer = self._take_steer() if (self.can_continue and not self.cancelled and steps_left(self.budgets, self.steps_taken) > 0) else None
+        steer = self._take_steer() if (not self.cancelled and steps_left(self.budgets, self.steps_taken) > 0) else None
         may_steer = bool(steer) and decision["action"] == "end" and decision["reason"] in ("answered", "writes_done")
         if nudge or may_steer:
-            reply: Dict[str, Any] = {"role": "assistant", "content": out.text}
-            if out.response_items:
-                reply["responseItems"] = out.response_items
             content = "\n\n".join(p for p in (wrap_reminder(nudge) if nudge else "", steer or "") if p)
-            self.messages = [*self.messages, reply, {"role": "user", "content": content}]
-            self._next = {"messages": self.messages, "step": self.steps_taken, "final": steps_left(self.budgets, self.steps_taken) == 1}
+            self.messages = [*self.messages, self._bare_reply(out), {"role": "user", "content": content}]
+            self._queue_next()
             await _maybe_await(self.observer.on_step_executed(self.progress()))
             return
 
@@ -410,7 +441,7 @@ class AgentRun:
                 self.messages = [*self.messages, {"role": "user", "content": STEP_LIMIT_NOTE}]
             self._compact_if_needed()
             # Before the observer: a snapshot taken there must know a step follows.
-            self._next = {"messages": self.messages, "step": self.steps_taken, "final": decision["final"]}
+            self._queue_next(final=decision["final"])
             await _maybe_await(self.observer.on_step_executed(self.progress()))
             return
 
@@ -528,7 +559,7 @@ class AgentRun:
         await _maybe_await(self.observer.on_finish(summary))
 
     def token_ratio(self) -> Optional[float]:
-        """measured ÷ estimated for the last step the provider counted, unclamped (run.ts tokenRatio)."""
+        """measured ÷ estimated for the last step the provider counted, unclamped."""
         if not self.measured or not self.measured.get("tokens", 0) > 0:
             return None
         estimated = prompt_tokens(self.messages[: self.measured["length"]])
@@ -539,6 +570,14 @@ class AgentRun:
         sent, every step's messages as last sent, and the step that ended it — for the next turn to replay
         verbatim (cache_continuity.md §3.1)."""
         return [dict(m) for m in [*self.messages[max(0, self.initial_count - 1):], *self._final_messages]]
+
+    @staticmethod
+    def _bare_reply(out: StepOutput) -> Dict[str, Any]:
+        """A reply the turn goes on from with a user message (a retry, a nudge, a steer): sent back without its thinking."""
+        reply: Dict[str, Any] = {"role": "assistant", "content": out.text}
+        if out.response_items:
+            reply["responseItems"] = out.response_items
+        return reply
 
     @staticmethod
     def _reply_of(out: StepOutput) -> Dict[str, Any]:
@@ -564,7 +603,7 @@ class AgentRun:
         return {
             "messages": self.messages, "initialCount": self.initial_count, "stepsTaken": self.steps_taken, "correctiveUsed": self.corrective_used,
             "chatTexts": self.chat_texts, "timeline": self.timeline, "trace": self.trace, "stray": self.stray, "wrote": self.wrote,
-            "effects": self.effects, "usage": self.usage, "stepLog": self.step_log[-6:], "guardFloor": max(0, self.guard_floor - (len(self.step_log) - len(self.step_log[-6:]))),
+            "effects": self.effects, "canvasIssueStep": self.canvas_issue_step, "usage": self.usage, "stepLog": self.step_log[-6:], "guardFloor": max(0, self.guard_floor - (len(self.step_log) - len(self.step_log[-6:]))),
             "next": self._next is not None,
             "final": bool(self._next and self._next["final"]),
             "run": {
@@ -572,9 +611,12 @@ class AgentRun:
                 "readIds": list(run.read_ids), "reads": run.reads, "touched": list(run.touched.values()),
                 "startOutline": run.start_outline, "lastList": run.last_list,
                 "selectionAttempted": run.selection_attempted, "selectionApplied": run.selection_applied,
+                "selectionWritten": run.selection_written, "selectionAnchor": run.selection_anchor, "selectionCutOffs": run.selection_cut_offs,
                 "plan": list(run.plan), "question": run.question, "textSeen": dict(run.text_seen), "attachmentChars": run.attachment_chars,
-                "rewriteLossWarned": sorted(run.rewrite_loss_warned), "userUrls": list(run.user_urls), "webSaved": sorted(run.web_saved),
-                "renamedFrom": dict(run.renamed_from), "headingChanged": sorted(run.heading_changed),
+                "rewriteLossWarned": sorted(run.rewrite_loss_warned), "pendingRewrites": dict(run.pending_rewrites),
+                "opaqueWrites": sorted(run.opaque_writes),
+                "userUrls": list(run.user_urls), "webSaved": sorted(run.web_saved),
+                "renamedFrom": dict(run.renamed_from),
             },
             "planNudges": self.plan_nudges, "longReasoningDue": self.long_reasoning_due,
             "htmlReadPending": self.html_read_pending, "htmlReadNudged": self.html_read_nudged, "planBaseline": run.plan_baseline,
@@ -583,7 +625,6 @@ class AgentRun:
         }
 
     def restore(self, snap: Dict[str, Any], stored: Callable[[str], Optional[str]]) -> None:
-        from .types import restore_seen
         self.messages = list(snap["messages"])
         self.initial_count = int(snap.get("initialCount") or self.initial_count)
         self.steps_taken = snap["stepsTaken"]
@@ -593,7 +634,8 @@ class AgentRun:
         self.trace = list(snap["trace"])
         self.stray = snap["stray"]
         self.wrote = snap["wrote"]
-        self.effects = dict(snap["effects"])
+        self.effects = {"canvasIssueAfterWrites": False, **dict(snap["effects"])}
+        self.canvas_issue_step = int(snap.get("canvasIssueStep") or 0)
         self.usage = dict(snap.get("usage") or self.usage)
         self.step_log = list(snap.get("stepLog") or [])
         self.guard_floor = int(snap.get("guardFloor") or 0)
@@ -608,14 +650,18 @@ class AgentRun:
         run.last_list = snap["run"]["lastList"]
         run.selection_attempted = snap["run"]["selectionAttempted"]
         run.selection_applied = snap["run"]["selectionApplied"]
+        run.selection_written = snap["run"].get("selectionWritten")
+        run.selection_anchor = snap["run"].get("selectionAnchor")
+        run.selection_cut_offs = int(snap["run"].get("selectionCutOffs") or 0)
         run.plan = list(snap["run"].get("plan") or [])
         run.question = snap["run"].get("question")
         run.text_seen = dict(snap["run"].get("textSeen") or {})
         run.user_urls = list(snap["run"].get("userUrls") or [])
         run.web_saved = set(snap["run"].get("webSaved") or [])
         run.renamed_from = dict(snap["run"].get("renamedFrom") or {})
-        run.heading_changed = set(snap["run"].get("headingChanged") or [])
         run.rewrite_loss_warned = set(snap["run"].get("rewriteLossWarned") or [])
+        run.pending_rewrites = dict(snap["run"].get("pendingRewrites") or {})
+        run.opaque_writes = set(snap["run"].get("opaqueWrites") or [])
         run.attachment_chars = int(snap["run"].get("attachmentChars") or 0)
         self.plan_nudges = int(snap.get("planNudges") or 0)
         self.long_reasoning_due = snap.get("longReasoningDue")
@@ -630,4 +676,4 @@ class AgentRun:
         self.last_results_start = int(snap.get("lastResultsStart") or 0)
         self.measured = snap.get("measured")
         if snap.get("next"):
-            self._next = {"messages": self.messages, "step": self.steps_taken, "final": snap.get("final", False)}
+            self._queue_next(final=bool(snap.get("final")))

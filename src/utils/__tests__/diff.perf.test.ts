@@ -1,9 +1,10 @@
 import { describe, it, expect } from 'vitest'
 import { diffHtml } from '../diff'
-import { parseEditBlocks, applyEditBlocks } from '../text'
 
 /**
- * Performance characterization for the diff / edit-apply pipeline.
+ * Performance characterization for diffHtml. (The edit-apply pipeline runs on
+ * the server, scripts/wc_text/text.py; its inputs from here are golden cases in
+ * scripts/parity/fixtures/text_server.json.)
  *
  * These tests build dummy documents and run each realistic "match pattern" the
  * LLM output produces, measuring wall-clock time. Thresholds are intentionally
@@ -133,46 +134,4 @@ describe('diffHtml performance — match patterns', () => {
     expect(ms).toBeLessThan(700)
   })
 
-})
-
-// ── Edit-block pipeline (Method A) ────────────────────────────────────────────
-
-describe('edit-block pipeline performance', () => {
-  it('parse + apply 5 edits against a 400-paragraph document', () => {
-    const doc = makeDoc(400)
-    // Build 5 search/replace blocks targeting existing paragraphs.
-    const blocksText = [50, 120, 200, 300, 390]
-      .map(i => `<edit>\n<<<<<<< SEARCH\n<p>${para(i)}</p>\n=======\n<p>${para(i + 9000)}</p>\n>>>>>>> REPLACE\n</edit>`)
-      .join('\n')
-
-    const start = performance.now()
-    const parsed = parseEditBlocks(blocksText)
-    const applied = applyEditBlocks(doc, parsed.blocks)
-    const diffed = diffHtml(doc, applied.html)
-    const ms = performance.now() - start
-
-    console.log(`[perf] edit-pipeline (parse+apply+diff, 5 edits / 400 paras): ${ms.toFixed(1)}ms, failed=${applied.failed.length}`)
-
-    expect(parsed.blocks).toHaveLength(5)
-    expect(applied.failed).toHaveLength(0)
-    expect(diffed).toContain('<ins')
-    expect(ms).toBeLessThan(300)
-  })
-
-  it('whitespace-fuzzy match still applies within budget', () => {
-    const doc = makeDoc(400)
-    // SEARCH with collapsed/altered whitespace forces the fuzzy regex path.
-    const target = `<p>${para(200)}</p>`
-    const fuzzySearch = target.replace(/ /g, '\n  ')
-    const blocks = [{ search: fuzzySearch, replace: `<p>${para(200 + 9000)}</p>` }]
-
-    const start = performance.now()
-    const applied = applyEditBlocks(doc, blocks)
-    const ms = performance.now() - start
-
-    console.log(`[perf] edit-pipeline (fuzzy match, 400 paras): ${ms.toFixed(1)}ms, failed=${applied.failed.length}`)
-
-    expect(applied.failed).toHaveLength(0)
-    expect(ms).toBeLessThan(200)
-  })
 })

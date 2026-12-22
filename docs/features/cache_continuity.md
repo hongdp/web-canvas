@@ -83,9 +83,17 @@ when the copy the model has is gone or stale:
 
 - **CHAPTER INDEX**, **ATTACHMENTS index**: full when changed, else one
   line, "unchanged since …".
-- **Active chapter**: full when it is another chapter, or its text changed,
-  else "#n "title" — unchanged since your last turn; its text is earlier in
-  this conversation".
+- **Active chapter**: full when it is another chapter, or the user (or an
+  opaque external-text tool such as `polish_chapter`, `copy_paragraphs` from
+  another chapter/attachment, or `web_save` into the active chapter) changed
+  it; otherwise one line — either "unchanged since your last turn; its text
+  is earlier in this conversation" or, when the model itself edited the
+  chapter with no user edits since, "matches your edits from an earlier turn;
+  its text and your changes are earlier in this conversation". Incremental
+  edits preserve `baseTurn` (the turn that carried the full chapter) beside
+  `turn` (the latest edit turn) so compaction past either turn sends the
+  full chapter again. `selected_text` turns participate in the same
+  active-chapter abbreviation while still sending the selected text itself.
 - **Pinned chapters**: see 3.3.
 
 "The copy the model has" is recorded per part with the turn (assistant

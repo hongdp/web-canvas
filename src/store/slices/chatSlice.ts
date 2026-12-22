@@ -30,16 +30,12 @@ export interface ChatSlice {
    * far was invisible for exactly that reason.
    */
   lastTurnCache: {
-    provider: string
     promptTokens: number
     cachedTokens: number | null
-    firstTokenMs: number | null
   } | null
   setLastTurnCache: (record: {
-    provider: string
     promptTokens: number
     cachedTokens: number | null
-    firstTokenMs: number | null
   }) => void
   sessionCacheMissTokens: number
   addSessionTokens: (input: number, output: number, cacheHit?: number) => void

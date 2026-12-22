@@ -1,4 +1,4 @@
-"""Port of src/agent/freshness.ts — what the model has been shown of each chapter."""
+"""What the model has been shown of each chapter (Python-owned; formerly src/agent/freshness.ts)."""
 from typing import Dict, Iterable, List, Optional
 
 from .context_ledger import hash_content

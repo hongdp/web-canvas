@@ -43,7 +43,7 @@ async function listOfficialModels(provider: LLMProvider, apiKey: string, baseUrl
     })
     if (!res.ok) return { names: [], windows: {} }
     const data = await res.json()
-    return { names: normalizeModelList(data), windows: normalizeContextWindows(data) }
+    return { names: normalizeModelList(data), windows: normalizeContextWindows(data), partial: data?.partial === true }
   } catch (err) {
     console.error(`Failed to fetch ${provider} models`, err)
     return { names: [], windows: {} }
@@ -97,7 +97,12 @@ function normalizeContextWindows(data: unknown): Record<string, number> {
   return out
 }
 
-type Listed = { names: string[]; windows: Record<string, number> }
+/**
+ * `partial`: the backend could not list everything the key can use (Fireworks: its
+ * deployments, from a second API). A configured model missing from such a list may
+ * well exist — a deployment's id is never in the catalog — so it is kept.
+ */
+type Listed = { names: string[]; windows: Record<string, number>; partial?: boolean }
 
 async function listLocalModelsDirect(baseUrl: string): Promise<Listed> {
   try {
@@ -146,7 +151,11 @@ export function useModelFetcher(
   setErrorMsg: (msg: string | null) => void,
   setIsLoadingModels: (loading: boolean) => void
 ) {
-  const { providerConfigs, setAvailableModels, updateProviderConfig } = useAppStore()
+  // The actions themselves are selected: the effects below depend on their
+  // identities, which the store never changes.
+  const providerConfigs = useAppStore(s => s.providerConfigs)
+  const setAvailableModels = useAppStore(s => s.setAvailableModels)
+  const updateProviderConfig = useAppStore(s => s.updateProviderConfig)
 
   // The effects re-run on the fields that decide a listing, not on every
   // config edit (a max-tokens change must not refetch anything).
@@ -175,7 +184,7 @@ export function useModelFetcher(
         return false
       }
       setAvailableModels(id, list)
-      if (!list.includes(config.model)) {
+      if (!list.includes(config.model) && !listed.partial) {
         updateProviderConfig(id, { model: spec.recommendedModel && list.includes(spec.recommendedModel) ? spec.recommendedModel : list[0] })
       }
       return true

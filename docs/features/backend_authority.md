@@ -95,8 +95,9 @@ generalizes them to the book.
   called in-process instead of via `/api/generate`.
 - **Tool execution reads and writes the document store**, never an editor:
   - the live preview is an event the client paints;
-  - a selection rewrite is placed by text (`alignSelectionBlocks`, already
-    built this way), from the request's captured selection text.
+  - a selection rewrite is placed by text (`align_selection_blocks` in
+    `wc_agent/tools/document_writes.py`, already built this way), from the
+    request's captured selection text.
 
 #### Runaway runs (user decision, 2026-10-08; built in phase 3, §4.3)
 
@@ -185,7 +186,9 @@ Each phase ships on its own and leaves the app working.
   (`revision`, `title`, `content`). A write without a base still wins, so
   an older client keeps working. A summary-only save neither bumps the
   revision nor publishes an event: a background summary would otherwise
-  turn every open tab's next save into a conflict.
+  turn every open tab's next save into a conflict. (The app's client sends
+  no summaries: its chapter saves carry `title`, `content` and
+  `baseRevision` only.)
 - Content files are replaced atomically (temp file + `os.replace`).
 - **Events:** `GET /api/books/{id}/events` is a server-sent event stream
   from an in-process hub (one uvicorn process, so a dict of asyncio queues
@@ -208,7 +211,32 @@ Each phase ships on its own and leaves the app working.
   **load as well as on save**. A save sends text only for a chapter that
   differs from it or is unsynced, with `baseRevision`. Re-sending an
   unchanged chapter after a reload would bump its revision and make
-  another tab's next save a conflict.
+  another tab's next save a conflict. A chapter with no text to send makes
+  no request.
+- **Replace all chapters** sends the new list as ONE `POST
+  /api/books/{id}/documents {documents, replaceAll: true}` with the client
+  id, after replacing the local list (`startChapterReplace` in
+  `documentSync.ts`). Until the server holds it the replacement is pending
+  for the book: a failure sets `serverSaveStatus: 'failed'` and keeps the
+  local list; every save sends the replacement again first and nothing else
+  until it lands (a chapter PUT would 404 and append); a resync applies no
+  chapter list while it is pending, nor one whose read began before it. A
+  book load, switch or sign-out forgets it (`abandonChapterReplace`); its
+  chapters are then ordinary unsynced ones, appended beside the server's by
+  the normal save. The replaced chapters' versions are kept. Three guards
+  keep a replacement and a save from crossing books or lists: a replacement
+  is sent, and its answer applied, only while it is the pending one and its
+  book is the open one (`isLive`), so one queued behind another never posts
+  a book opened meanwhile; a save that waited for a replacement stops when
+  another book is open by then; and a save that was out when its own book's
+  chapters were replaced sends no chapter and creates none
+  (`chapterReplaceEpoch(bookId)`, counted per book, so a replacement in
+  another book leaves it to finish) — the import's own store write
+  scheduled the save that follows.
+- **Deleting the only chapter** sends the DELETE with the client id and,
+  signed in, creates the fallback chapter `unsynced`: the own `deleted` echo
+  and any resync keep it, and the next save creates it on the server (PUT →
+  404 → POST).
 - **A 409** keeps the local text as a version snapshot, adopts the server's
   copy and shows a banner ("Open history"). Two identical copies are
   adopted silently. The agent's writes take the same path: they mark the
@@ -230,7 +258,9 @@ Each phase ships on its own and leaves the app working.
     keystroke landed during the fetch);
   - an unloaded chapter only moves its revision;
   - structural events, and a reconnect after a drop, re-read the chapter
-    list (`resyncBook`).
+    list (`resyncBook`); each of its reads (the book GET, a chapter
+    refetch) is aborted after 30 s (`RESYNC_READ_TIMEOUT_MS`), so a hung
+    request cannot block the book's later resyncs.
   
   During an agent run, an event that changes a chapter the run has read
   surfaces as a user edit, and the run refuses to write over it
@@ -267,6 +297,12 @@ TypeScript file, function for function, with the same names in snake case:
 Not ported, by kind: browser-only helpers (blob URL and GIF conversion,
 `getTimestampId`), `collectDiffRanges` (it walks a ProseMirror document, so
 it belongs to the editor), and the React halves of the hooks.
+
+The table names each module's source as ported. Most of that TypeScript
+is gone since (§4.4): only functions the tab runs still have a TypeScript
+copy, and the rest of these modules — among them `text.py`'s tag parsing,
+edit matcher and local edit application, `paragraphs.py`'s numbered spans
+and edit operations, `context_ledger.py`'s planner — is Python-owned.
 
 **The harness.** `src/parity/__tests__/parity.test.ts` holds every case:
 it runs each through the TypeScript and writes `{input, output}` to
@@ -321,7 +357,7 @@ carries `polish: {documentId, language}`, and `_execute_polish` runs the
 chapter through the polish model with no agent loop — queued like a turn,
 locked, snapshotted and written by the server, its record the one the tab
 built (one tool line, the chapter in "changed this turn"). Stop sets the
-run's `stop_event` and aborts its side jobs (`_ModelCall`), so a chunk in
+run's `stop_event` and aborts its side jobs (`_ModelCall`, `server_run_ports.py`), so a chunk in
 flight keeps its draft — the agent's `polish_chapter` tool stops the same way.
 
 **The history budget is calibrated** as the tab's is (`tokenCalibration.ts`):
@@ -329,8 +365,9 @@ a finished run stores measured ÷ estimated prompt tokens (`AgentRun.token_ratio
 clamped to [1, 3]) in its provider|model `run_context` state, and the next
 turn's budget divides the window by it (`server_context._token_ratio`).
 
-**Server** (`scripts/server_runs.py`, `server_context.py`,
-`server_documents.py`, the `wc_agent/` package):
+**Server** (`scripts/server_runs.py` — the engine — with `server_run_store.py`
+(the run's row and stored request) and `server_run_ports.py` (its ports),
+`server_context.py`, `server_documents.py`, the `wc_agent/` package):
 
 - `wc_agent/` is the port of `src/agent`: the run controller as an async
   loop (`run.py`), the registry, and every tool — the three writes,
@@ -378,9 +415,22 @@ turn's budget divides the window by it (`server_context._token_ratio`).
   history is the client's snapshot corrected on start: a bubble that was
   still a placeholder is read from the messages table, and turns that
   landed meanwhile are appended. **Stop holds the queue**: the step in
-  flight is aborted, the run ends as `stopped`, and queued requests stay
-  listed with "send now" and "remove" (`/start`, `DELETE`); a new request
-  while nothing runs still starts at once.
+  flight is aborted, the run ends as `stopped`, and the requests queued at
+  that moment stay listed with "send now" and "remove" (`/start`,
+  `DELETE`); a new request while nothing runs still starts at once, and one
+  sent while held requests wait queues behind them. The hold covers only
+  the requests queued at Stop (a Stop with none queued sets none): it ends
+  by itself once the book has no queued run left — a held request started
+  or removed, a new request sent into an empty queue, or a restart that
+  finds none (`RunEngine._release_hold_if_drained`). `POST …/runs/queue
+  {held}` still sets or clears it.
+- **Deleting a book takes its runs** (`RunEngine.delete_book`, awaited by
+  `DELETE /api/books/{id}` before the book's rows go): its queued and paused
+  runs are ended, the running one is stopped and awaited (its job aborted
+  and its task cancelled after `DELETE_STOP_WAIT_S`), each marked
+  `discarded` so a late persist writes nothing; then the queue hold and the
+  `runs` / `run_books` rows are deleted (`server_run_store.delete_book_runs`).
+  A book made again under the same id starts with no runs and no hold.
 - **Pause, never kill** ("Runaway runs"). Between steps the engine
   suspends a run, with a `paused` event naming why and the last three
   steps' calls, answers and reasoning heads: `repeating` — the last three
@@ -416,7 +466,8 @@ turn's budget divides the window by it (`server_context._token_ratio`).
   so a restart keeps it. The client sends it from `handleSendMessage` when a
   run is attached and streaming; the user message goes into the chat with no
   bubble of its own.
-- **The analyze and polish ports** (`_AnalyzePort`, `_PolishPort`) keep the
+- **The analyze and polish ports** (`_AnalyzePort`, `_PolishPort` in
+  `server_run_ports.py`) keep the
   run as `self.owner`: as `self.run` it hid their `run()` method and every
   server-side `analyze_book`/`polish_chapter` failed (fixed 2026-10-09,
   agentic_chat_loop.md §0.11). A tool that raises is logged with its
@@ -492,9 +543,15 @@ every run ever made, finished or not, and in every copy of
 `metadata.db`. Now (`server_secrets.py`) a live run (queued, running,
 paused) stores its key sealed (Fernet) with a key file beside the database
 (`run_secret.key`, mode 0600), and a finished run (done, stopped, error)
-stores none; the stored request is rewritten on every persist. Rows written
-before this are scrubbed once at startup and the database is vacuumed, so
-the old text does not survive in free pages. If the key file is lost, a
+stores none; the stored request is written again at every status change
+(where its key is sealed or dropped) and whenever it changed, while a step
+updates only its progress columns (`Run.persist_progress`). A finished
+run's stored request also leaves out `history` and `images`
+(`_LIVE_ONLY_REQUEST_FIELDS`): only a live run is rebuilt from them, and
+they made the table grow with the square of a book's turns; a live row keeps
+both for a restart. Rows written before keys were sealed are scrubbed once
+at startup — the key only, the rest of the row as it was — and the database
+is vacuumed, so the old text does not survive in free pages. If the key file is lost, a
 live run resumes without a key and its next call fails and pauses it.
 Not covered: the settings sync (`user_settings.provider_configs`, one row
 per user since 2026-10-10) keeps provider keys on purpose, so a new device gets them, and older
@@ -543,6 +600,27 @@ single undo step) lives in the hook itself, with no tool context behind it.
   fixtures joined `PYTHON_OWNED`; `--rewrite-python-owned` now rewrites only
   outputs that changed, with JS-style integers, so a no-op run leaves every
   file byte-identical. `prompt_texts.json` is edited directly.
+- **Function by function** (2026-12-03): five modules the tab still runs in
+  part kept, in TypeScript, only the functions the bundle reaches (checked
+  by grepping an unminified build). `text.ts` keeps `getTimestampId`,
+  `chapterAttribute`, `newChapterAttribute`, `stripDocStatus`,
+  `isBlankContent` and the image converters; `paragraphs.ts` the paragraph
+  reading (`blockText`, `tableText`, `pipeTableHtml`, `paragraphBlocks`,
+  `chapterParagraphs`, `chapterChars`); `contextLedger.ts` `hashContent`;
+  `reasoningEffort.ts` the capability table and levels;
+  `hooks/chat/streamHandlers.ts` the splitter, the selection helpers and the
+  notices. `utils/unicode.ts` went whole. The server-only rest — tag and
+  edit-block parsing, the six-level matcher, local edit application and the
+  reply checks; paragraph spans, edit operations and rewrite loss; the
+  ledger planner; effort resolution and the provider thinking fields; the
+  run notes and completion warnings — is Python-owned. Before the cut, the
+  unit tests' inputs were added as parity cases (191; TypeScript and Python
+  agreed on every one); then those functions' cases moved, unchanged, into
+  golden files named `<module>_server.json` (`text_server`,
+  `paragraphs_server`, `context_ledger_server`, `reasoning_effort_server`)
+  and `run_notes.json`. A fixture's `"module"` is its file name
+  (`test_every_fixture_is_named_after_its_module`). `reasoning_budget_tokens`
+  had no caller and was deleted on both sides.
 - **§6 is done:** the tab's "refuse while a turn streams" path went with the
   loop (6.3), and part C built 6.2 server-side.
 
@@ -613,7 +691,8 @@ as queued (cancelable).
 - **A selection made with it** is carried as its text, and placed by text
   when it runs.
 - **Stop pauses the queue** (user decision): the current run stops, and
-  queued requests stay listed, each with "send now" and "remove".
+  the requests queued at that moment stay listed, each with "send now" and
+  "remove". The hold ends once none of them is left (§4.3).
 - **Server-side**, so the queue survives reloads and is the same on every
   device.
 

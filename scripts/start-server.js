@@ -1,36 +1,33 @@
-import { createServer } from 'vite'
+import { createServer, loadEnv } from 'vite'
 import path from 'path'
 import fs from 'fs'
 import { spawn } from 'child_process'
 
-// Load env files manually (mirrors Vite's precedence: .env.local > .env)
-// This ensures VITE_STORAGE_DIR and other vars are available to the Node process.
-const root = process.cwd()
-for (const envFile of ['.env', '.env.local']) {
-  const envPath = path.join(root, envFile)
-  if (fs.existsSync(envPath)) {
-    const lines = fs.readFileSync(envPath, 'utf-8').split('\n')
-    for (const line of lines) {
-      const trimmed = line.trim()
-      if (!trimmed || trimmed.startsWith('#')) continue
-      const eqIdx = trimmed.indexOf('=')
-      if (eqIdx === -1) continue
-      const key = trimmed.slice(0, eqIdx).trim()
-      const val = trimmed.slice(eqIdx + 1).trim()
-      // Only set if not already defined in the shell environment
-      if (!(key in process.env)) process.env[key] = val
-    }
-  }
+const args = process.argv
+
+// Check if mode is provided
+const modeIdx = args.indexOf('--mode')
+const mode = (modeIdx !== -1 && args[modeIdx + 1]) ? args[modeIdx + 1] : undefined
+
+// Problem: a key defined in both .env and .env.local took the .env value, and
+//   a quoted value kept its quotes, under `npm run dev` only (a build read the
+//   files correctly). The Python API, spawned below, got the same wrong values.
+// Root Cause: a hand-rolled parser read .env first and let the first value
+//   win, without dotenv's quoting or comment rules; and Vite gives a key
+//   already in process.env priority over its own files, so the wrong value
+//   reached the browser too.
+// Fix: read the files with Vite's own loadEnv (the mode the dev server runs
+//   in, all keys): .env.[mode].local > .env.[mode] > .env.local > .env, with
+//   dotenv quoting, comments and $VAR expansion. A key the shell already set
+//   is never overwritten.
+for (const [key, value] of Object.entries(loadEnv(mode ?? 'development', process.cwd(), ''))) {
+  if (!(key in process.env)) process.env[key] = value
 }
 
-const args = process.argv
 const dirIdx = args.indexOf('--storage-dir')
-let storageDir = ''
-if (dirIdx !== -1 && args[dirIdx + 1]) {
-  storageDir = args[dirIdx + 1]
-} else {
-  storageDir = process.env.VITE_STORAGE_DIR || 'storage'
-}
+const storageDir = (dirIdx !== -1 && args[dirIdx + 1])
+  ? args[dirIdx + 1]
+  : process.env.VITE_STORAGE_DIR || 'storage'
 
 // Make sure storage dir is resolved and exists
 const absoluteStorageDir = path.resolve(process.cwd(), storageDir)
@@ -40,10 +37,6 @@ if (!fs.existsSync(absoluteStorageDir)) {
 
 process.env.VITE_STORAGE_DIR = absoluteStorageDir
 console.log(`[Storage Server] Materializing local storage in: ${absoluteStorageDir}`)
-
-// Check if mode is provided
-const modeIdx = args.indexOf('--mode')
-const mode = (modeIdx !== -1 && args[modeIdx + 1]) ? args[modeIdx + 1] : undefined
 
 // Check if host is provided to expose server (e.g. --host or --host 0.0.0.0)
 const hostIdx = args.indexOf('--host')

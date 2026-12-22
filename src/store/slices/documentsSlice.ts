@@ -12,7 +12,8 @@ import { useAppStore } from '../useAppStore'
 // Pure, so it lives with the other HTML helpers; re-exported for the guard's
 // existing callers and tests.
 import { isBlankContent } from '../../utils/text'
-import { CLIENT_ID, CLIENT_ID_HEADER, markSaved, recordServerCopy } from '../documentSync'
+import { CLIENT_ID, CLIENT_ID_HEADER, markSaved, newChapterBody, recordServerCopy, serverCopies, startChapterReplace } from '../documentSync'
+import { withAutoSavePaused } from '../syncRuntime'
 export { isBlankContent }
 
 /** How a write to a chapter is checked (see refusesBlanking below). */
@@ -36,7 +37,12 @@ export interface DocumentsSlice {
    * chapter alone — the agent creates a chapter first and opens it only when
    * its first write starts (agentic_chat_loop.md D6).
    */
-  addDocument: (title?: string, content?: string, options?: { activate?: boolean }) => string
+  /**
+   * Create a chapter. `afterId` places it right after that chapter (the
+   * sidebar's "add" puts it after the open one); without it, or when that
+   * chapter is gone, it goes at the end.
+   */
+  addDocument: (title?: string, content?: string, options?: { activate?: boolean; afterId?: string }) => string
   importAllDocuments: (docs: { title: string; content: string }[]) => void
   reorderDocuments: (newDocs: CanvasDocument[]) => void
   deleteDocument: (id: string) => void
@@ -102,6 +108,34 @@ const refusesBlanking = (
   return true
 }
 
+/**
+ * The store update for a write to one chapter (updateDocument and
+ * updateActiveDocument differ only in which chapter): refused when it would
+ * blank the chapter unasked, flagged unsynced when its text or title changes,
+ * and written to IndexedDB (debounced).
+ */
+const applyDocumentUpdate = (
+  state: AppState,
+  id: string,
+  updates: Partial<CanvasDocument>,
+  options: DocumentWriteOptions | undefined
+): Partial<AppState> => {
+  if (refusesBlanking(state.documents.find(d => d.id === id), updates, options)) return {}
+  const updatedDocs = state.documents.map((d) => {
+    if (d.id === id) {
+      return {
+        ...d,
+        ...updates,
+        ...(changesText(d, updates) ? { unsynced: true } : {}),
+        updatedAt: new Date().toISOString(),
+      }
+    }
+    return d
+  })
+  saveDocumentsToIndexedDB(updatedDocs, false)
+  return { documents: updatedDocs }
+}
+
 export const createDocumentsSlice: StateCreator<AppState, [], [], DocumentsSlice> = (set) => {
   const initialDocs = MOCK_DOCUMENTS
   const initialActiveId = loadSavedActiveDocId(initialDocs)
@@ -126,11 +160,12 @@ export const createDocumentsSlice: StateCreator<AppState, [], [], DocumentsSlice
       if (needed.length === 0) return
       await loadDocumentContents(state.activeBookId, needed, {
         onLoaded: (id, content, revision) => {
-          useAppStore.setState((s) => ({
+          // The server's own text: loading it is no reason to save the book.
+          withAutoSavePaused(() => useAppStore.setState((s) => ({
             documents: s.documents.map(d =>
               d.id === id ? { ...d, content, contentLoaded: true, ...(revision !== undefined ? { revision } : {}) } : d
             )
-          }))
+          })))
           // The server's copy: not something to send back (documentSync).
           const loaded = useAppStore.getState().documents.find(d => d.id === id)
           if (loaded) recordServerCopy(id, loaded)
@@ -156,8 +191,13 @@ export const createDocumentsSlice: StateCreator<AppState, [], [], DocumentsSlice
       }
       let docId = ''
 
+      let placedInside = false
       set((state) => {
-        const updatedDocs = [...state.documents, newDoc]
+        const at = options?.afterId ? state.documents.findIndex(d => d.id === options.afterId) : -1
+        placedInside = at >= 0 && at < state.documents.length - 1
+        const updatedDocs = at >= 0
+          ? [...state.documents.slice(0, at + 1), newDoc, ...state.documents.slice(at + 1)]
+          : [...state.documents, newDoc]
         saveDocumentsToIndexedDB(updatedDocs, true)
         docId = newDoc.id
         if (!activate) return { documents: updatedDocs }
@@ -179,13 +219,19 @@ export const createDocumentsSlice: StateCreator<AppState, [], [], DocumentsSlice
             [CLIENT_ID_HEADER]: CLIENT_ID
           },
           body: JSON.stringify({
-            documents: [{ id: newDoc.id, title: newDoc.title, content: newDoc.content, createdAt: newDoc.createdAt, updatedAt: newDoc.updatedAt }]
+            documents: [newChapterBody(newDoc)]
           })
         }).then(res => res.ok ? res.json() : null)
           .then(body => {
             useAppStore.getState().adoptServerUpdatedAt(body?.updatedAt)
             // Created: the server holds this text at revision 1.
             if (body) markSaved(newDoc.id, newDoc, body.revision ?? 1)
+            // The server appends a created chapter; one placed inside the
+            // book sends the order once the server has it.
+            if (body && placedInside) {
+              const now = useAppStore.getState()
+              now.reorderDocuments(now.documents)
+            }
           })
           .catch(e => console.error('Failed to sync new document to server', e))
       }
@@ -195,16 +241,21 @@ export const createDocumentsSlice: StateCreator<AppState, [], [], DocumentsSlice
 
     importAllDocuments: (newDocs) => {
       if (newDocs.length === 0) return
+      const signedIn = Boolean(useAppStore.getState().user)
 
       const formattedDocs: CanvasDocument[] = newDocs.map((doc, idx) => ({
         id: `doc-${Date.now()}-${idx}`,
         title: doc.title || `Chapter ${idx + 1}`,
         content: doc.content || '<p></p>',
         contentLoaded: true,
+        // Not on the server until the replacement lands; kept across a
+        // resync or reload until then (documentSync.mergeServerChapters).
+        ...(signedIn ? { unsynced: true } : {}),
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       }))
 
+      const replaced = useAppStore.getState().documents
       set(() => {
         saveDocumentsToIndexedDB(formattedDocs, true)
         localStorage.setItem('web_canvas_active_document_id', formattedDocs[0].id)
@@ -213,6 +264,18 @@ export const createDocumentsSlice: StateCreator<AppState, [], [], DocumentsSlice
           activeDocumentId: formattedDocs[0].id
         }
       })
+      // The replaced chapters are gone: forget what the server held of them.
+      for (const d of replaced) serverCopies.delete(d.id)
+
+      // Then the server, in one request (documentSync.startChapterReplace).
+      // Version snapshots of the replaced chapters stay, here and there.
+      const state = useAppStore.getState()
+      if (state.user) {
+        void startChapterReplace(state.activeBookId || 'default').then(ok => {
+          // Local state stays; the next save sends the replacement again.
+          if (!ok) useAppStore.setState({ serverSaveStatus: 'failed' })
+        })
+      }
     },
 
     reorderDocuments: (newDocs) => {
@@ -248,13 +311,23 @@ export const createDocumentsSlice: StateCreator<AppState, [], [], DocumentsSlice
           newActiveId = filteredDocs[0]?.id || ''
         }
 
-        // If all docs are deleted, add a fresh fallback doc
+        // If all docs are deleted, add a fresh fallback doc.
+        // Problem: deleting the only chapter left a signed-in book with none.
+        //   The fallback was neither sent nor flagged, so the resync the
+        //   server's `deleted` event set off (the DELETE carried no client
+        //   id, so the echo was not recognised) dropped it as a chapter the
+        //   server no longer lists.
+        // Fix: the DELETE names this tab, and the fallback is unsynced until
+        //   the server holds it — kept by any resync or reload
+        //   (mergeServerChapters), and created there by the next save
+        //   (PUT → 404 → POST in syncToServer).
         if (filteredDocs.length === 0) {
           const fallbackDoc: CanvasDocument = {
             id: `doc-${Date.now()}`,
             title: 'Chapter 1: Welcome',
             content: '<h1>Getting Started</h1><p>Start writing...</p>',
             contentLoaded: true,
+            ...(state.user ? { unsynced: true } : {}),
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
           }
@@ -277,7 +350,8 @@ export const createDocumentsSlice: StateCreator<AppState, [], [], DocumentsSlice
         fetch(`/api/books/${state.activeBookId}/documents/${id}`, {
           method: 'DELETE',
           headers: {
-            'X-CSRF-Token': state.csrfToken || ''
+            'X-CSRF-Token': state.csrfToken || '',
+            [CLIENT_ID_HEADER]: CLIENT_ID
           }
         }).then(res => res.ok ? res.json() : null)
           .then(body => useAppStore.getState().adoptServerUpdatedAt(body?.updatedAt))
@@ -286,41 +360,11 @@ export const createDocumentsSlice: StateCreator<AppState, [], [], DocumentsSlice
     },
 
     updateDocument: (id, updates, options) => {
-      set((state) => {
-        if (refusesBlanking(state.documents.find(d => d.id === id), updates, options)) return {}
-        const updatedDocs = state.documents.map((d) => {
-          if (d.id === id) {
-            return {
-              ...d,
-              ...updates,
-              ...(changesText(d, updates) ? { unsynced: true } : {}),
-              updatedAt: new Date().toISOString(),
-            }
-          }
-          return d
-        })
-        saveDocumentsToIndexedDB(updatedDocs, false)
-        return { documents: updatedDocs }
-      })
+      set((state) => applyDocumentUpdate(state, id, updates, options))
     },
 
     updateActiveDocument: (updates, options) => {
-      set((state) => {
-        if (refusesBlanking(state.documents.find(d => d.id === state.activeDocumentId), updates, options)) return {}
-        const updatedDocs = state.documents.map((d) => {
-          if (d.id === state.activeDocumentId) {
-            return {
-              ...d,
-              ...updates,
-              ...(changesText(d, updates) ? { unsynced: true } : {}),
-              updatedAt: new Date().toISOString(),
-            }
-          }
-          return d
-        })
-        saveDocumentsToIndexedDB(updatedDocs, false)
-        return { documents: updatedDocs }
-      })
+      set((state) => applyDocumentUpdate(state, state.activeDocumentId, updates, options))
     },
 
     setDocumentPinned: (id, pinned) => {

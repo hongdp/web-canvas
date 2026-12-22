@@ -1,12 +1,15 @@
-import { useState, useRef, useEffect, lazy, Suspense, useCallback, useMemo } from 'react'
+import { useState, useRef, useEffect, lazy, Suspense, useCallback, useMemo, type ReactNode } from 'react'
 import { Sparkles } from 'lucide-react'
 import { ChatPanel } from './components/ChatPanel'
 import { ChaptersSidebar } from './components/ChaptersSidebar'
 import { AppHeader } from './components/AppHeader'
 import { CanvasHeader } from './components/CanvasHeader'
 import { CHAT_WIDTH, clampSize, loadPersistedSize, savePersistedSize } from './utils/layoutPrefs'
+import { getLayoutMode, type LayoutMode } from './utils/layoutMode'
 import { CanvasFooter } from './components/CanvasFooter'
+import { CanvasBanners } from './components/CanvasBanners'
 import { VersionHistorySidebar } from './components/VersionHistorySidebar'
+import { useShallow } from 'zustand/react/shallow'
 import { useAppStore, isEditLocked } from './store/useAppStore'
 import { commitEditorHtml } from './store/editorChange'
 import { DOMParser as ProseMirrorDOMParser } from '@tiptap/pm/model'
@@ -30,6 +33,44 @@ import { connectBookEvents } from './store/bookEvents'
 // deps change every render and refetch in a loop (429 rate-limit).
 const noop = () => {}
 
+/** The centered spinner shown before the store is ready and while the sign-in form loads. */
+function LoadingShell({ children }: { children: ReactNode }) {
+  return (
+    <div style={{
+      display: 'flex',
+      flexDirection: 'column',
+      alignItems: 'center',
+      justifyContent: 'center',
+      height: '100%',
+      width: '100%',
+      backgroundColor: 'var(--bg-primary)',
+      color: 'var(--text-primary)',
+      gap: '1.5rem',
+      fontFamily: 'system-ui, sans-serif'
+    }}>
+      <div style={{ position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+        <div className="animate-spin" style={{
+          width: '48px',
+          height: '48px',
+          borderRadius: '50%',
+          border: '3px solid var(--border-color)',
+          borderTopColor: 'var(--accent)'
+        }} />
+        <Sparkles size={20} style={{ position: 'absolute', color: 'var(--accent)' }} />
+      </div>
+      {children}
+    </div>
+  )
+}
+
+// What the header and footer show when the book has no chapter. Module-level
+// so its identity is stable: both are memoized on their `activeDoc` prop.
+const FALLBACK_DOC = {
+  id: 'default',
+  title: 'Untitled Chapter',
+  content: '<p>Start writing...</p>'
+}
+
 function App() {
   const { t } = useTranslation()
   // Zustand store state
@@ -45,10 +86,23 @@ function App() {
     user,
     activeBookId,
     switchBook,
-    lastSyncedAt,
     syncNotice,
     setSyncNotice
-  } = useAppStore()
+  } = useAppStore(useShallow(s => ({
+    theme: s.theme,
+    documents: s.documents,
+    activeDocumentId: s.activeDocumentId,
+    isSidebarOpen: s.isSidebarOpen,
+    updateActiveDocument: s.updateActiveDocument,
+    toggleSidebar: s.toggleSidebar,
+    activeEditor: s.activeEditor,
+    isStoreInitialized: s.isStoreInitialized,
+    user: s.user,
+    activeBookId: s.activeBookId,
+    switchBook: s.switchBook,
+    syncNotice: s.syncNotice,
+    setSyncNotice: s.setSyncNotice,
+  })))
 
   // Local UI state
   // Persisted: a drag-set width that reset to 380 on every reload taught
@@ -59,15 +113,7 @@ function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
   const [isHistoryOpen, setIsHistoryOpen] = useState(false)
   const [imageGenInitialPrompt, setImageGenInitialPrompt] = useState('')
-  const getLayoutMode = (width: number, height: number): 'desktop' | 'portrait' | 'landscape' | 'tablet-square' => {
-    if (width >= 1024) return 'desktop'
-    if (width > height && height < 500) return 'landscape'
-    const ratio = width / height
-    if (ratio >= 0.75 && ratio <= 1.35) return 'tablet-square'
-    return 'portrait'
-  }
-
-  const [layoutMode, setLayoutMode] = useState<'desktop' | 'portrait' | 'landscape' | 'tablet-square'>(
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>(
     getLayoutMode(window.innerWidth, window.innerHeight)
   )
 
@@ -247,7 +293,7 @@ function App() {
       window.removeEventListener('focus', handleFocusOrVisible)
       document.removeEventListener('visibilitychange', handleFocusOrVisible)
     }
-  }, [activeBookId, switchBook, lastSyncedAt])
+  }, [activeBookId, switchBook])
 
   // Live chapter changes from other tabs and devices (store/bookEvents).
   useEffect(() => {
@@ -255,23 +301,23 @@ function App() {
     return connectBookEvents(activeBookId)
   }, [user, isStoreInitialized, activeBookId])
 
-  // Retrieve active document
-  const activeDoc = documents.find(d => d.id === activeDocumentId) || documents[0] || {
-    id: 'default',
-    title: 'Untitled Chapter',
-    content: '<p>Start writing...</p>'
-  }
+  // Retrieve active document. `openDoc` is the exact match the editor mounts
+  // for; `activeDoc` falls back so the header and footer always have one.
+  const openDoc = documents.find(d => d.id === activeDocumentId)
+  const activeDoc = openDoc || documents[0] || FALLBACK_DOC
 
-  const documentPlainTextContext = useMemo(() => htmlToPlainText(activeDoc.content), [activeDoc.content])
+  // Only the image-generation modal reads this, and only while it is open.
+  // Closed, it gets a constant '': parsing the whole chapter to plain text on
+  // every keystroke would be wasted work, and each new string would re-render
+  // the closed modal (the text is part of its reset key).
+  const documentPlainTextContext = useMemo(
+    () => (isImageGenOpen ? htmlToPlainText(activeDoc.content) : ''),
+    [isImageGenOpen, activeDoc.content]
+  )
   const hasPendingDiffs = activeDoc.content.includes('data-diff-id')
   // Accept/reject rewrite the open chapter: not while the assistant is
   // writing into it (it would commit a half-painted preview).
   const reviewLocked = useAppStore(s => isEditLocked(s, s.activeDocumentId))
-
-  // Handle theme changes
-  useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme)
-  }, [theme])
 
   // Handle theme changes
   useEffect(() => {
@@ -337,6 +383,13 @@ function App() {
     setIsImageGenOpen(true)
   }, [])
 
+  // Handed to memoized children (the header, the history drawer, the two
+  // modals): stable identities, or every App render would re-render them.
+  const openSettings = useCallback(() => setIsSettingsOpen(true), [])
+  const closeSettings = useCallback(() => setIsSettingsOpen(false), [])
+  const closeHistory = useCallback(() => setIsHistoryOpen(false), [])
+  const closeImageGen = useCallback(() => setIsImageGenOpen(false), [])
+
   useEffect(() => {
     const handleOpenImageEvent = (e: Event) => {
       const customEvent = e as CustomEvent<string>
@@ -346,10 +399,9 @@ function App() {
     return () => window.removeEventListener('open-image-gen', handleOpenImageEvent)
   }, [handleOpenImageGen])
 
-  // Memoized editor onChange — avoids re-creating this on every render which
-  // would cause the Editor to re-render on each App state change (e.g. chat input typing).
-  // The write itself (title-follows-heading, and why it may blank the
-  // chapter) lives in store/editorChange.
+  // The editor's onChange, bound to its chapter id by an inline wrapper where
+  // the Editor is rendered. The write itself (title-follows-heading, and why
+  // it may blank the chapter) lives in store/editorChange.
   const handleEditorChangeFor = useCallback((id: string, html: string) => {
     triggerUnsaved()
     commitEditorHtml(id, html)
@@ -366,70 +418,28 @@ function App() {
     const { to } = activeEditor.state.selection
     tr.insert(to, slice.content)
     activeEditor.view.dispatch(tr)
-    // Use getState() to avoid listing updateActiveDocument as a dependency (it's a new ref each render)
+    // Read through getState(): the action is not a dependency of this callback.
     useAppStore.getState().updateActiveDocument({ content: activeEditor.getHTML() })
     triggerUnsaved()
   }, [activeEditor, triggerUnsaved])
 
   if (!isStoreInitialized) {
     return (
-      <div style={{
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'center',
-        height: '100%',
-        width: '100%',
-        backgroundColor: 'var(--bg-primary)',
-        color: 'var(--text-primary)',
-        gap: '1.5rem',
-        fontFamily: 'system-ui, sans-serif'
-      }}>
-        <div style={{ position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          <div className="animate-spin" style={{
-            width: '48px',
-            height: '48px',
-            borderRadius: '50%',
-            border: '3px solid var(--border-color)',
-            borderTopColor: 'var(--accent)'
-          }} />
-          <Sparkles size={20} style={{ position: 'absolute', color: 'var(--accent)' }} />
-        </div>
+      <LoadingShell>
         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.25rem' }}>
           <h2 style={{ fontSize: '1.25rem', fontWeight: 600, margin: 0 }}>{t.app.materializingCanvas}</h2>
           <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', margin: 0 }}>{t.app.checkingStorage}</p>
         </div>
-      </div>
+      </LoadingShell>
     )
   }
 
   if (!user) {
     return (
       <Suspense fallback={
-        <div style={{
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          height: '100%',
-          width: '100%',
-          backgroundColor: 'var(--bg-primary)',
-          color: 'var(--text-primary)',
-          gap: '1.5rem',
-          fontFamily: 'system-ui, sans-serif'
-        }}>
-          <div style={{ position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <div className="animate-spin" style={{
-              width: '48px',
-              height: '48px',
-              borderRadius: '50%',
-              border: '3px solid var(--border-color)',
-              borderTopColor: 'var(--accent)'
-            }} />
-            <Sparkles size={20} style={{ position: 'absolute', color: 'var(--accent)' }} />
-          </div>
+        <LoadingShell>
           <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', margin: 0 }}>{t.app.loadingAuth}</p>
-        </div>
+        </LoadingShell>
       }>
         <AuthForm />
       </Suspense>
@@ -440,7 +450,7 @@ function App() {
   return (
     <div className={`app-container layout-${layoutMode}`}>
       {/* Top Application Bar */}
-      <AppHeader layoutMode={layoutMode} onOpenSettings={() => setIsSettingsOpen(true)} />
+      <AppHeader layoutMode={layoutMode} onOpenSettings={openSettings} />
 
       {/* Main split work area */}
       <main className="app-main">
@@ -496,89 +506,86 @@ function App() {
                 onOpenImageGen={handleOpenImageGen}
               />
 
-              {syncNotice && (
-                <div className="diff-review-banner sync-notice-banner" role="status">
-                  <span className="diff-banner-text">
-                    {t.app.syncConflict.message.replace('{title}', syncNotice.documentTitle)}
-                  </span>
-                  <div className="diff-banner-actions">
-                    <button
-                      onClick={() => { setIsHistoryOpen(true); setSyncNotice(null) }}
-                      className="diff-banner-btn neutral"
-                      type="button"
-                    >
-                      {t.app.syncConflict.openHistory}
-                    </button>
-                    <button onClick={() => setSyncNotice(null)} className="diff-banner-btn neutral" type="button">
-                      {t.app.dismiss}
-                    </button>
-                  </div>
-                </div>
-              )}
+              {(syncNotice || hasPendingDiffs) && (
+                <CanvasBanners>
+                  {syncNotice && (
+                    <div className="diff-review-banner sync-notice-banner" role="status">
+                      <span className="diff-banner-text">
+                        {t.app.syncConflict.message.replace('{title}', syncNotice.documentTitle)}
+                      </span>
+                      <div className="diff-banner-actions">
+                        <button
+                          onClick={() => { setIsHistoryOpen(true); setSyncNotice(null) }}
+                          className="diff-banner-btn neutral"
+                          type="button"
+                        >
+                          {t.app.syncConflict.openHistory}
+                        </button>
+                        <button onClick={() => setSyncNotice(null)} className="diff-banner-btn neutral" type="button">
+                          {t.app.dismiss}
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
-              {hasPendingDiffs && (
-                <div className="diff-review-banner">
-                  <span className="diff-banner-text">{t.app.diffReview.title}</span>
-                  <div className="diff-banner-actions">
-                    <button 
-                      onClick={handleAcceptAllDiffs} 
-                      className="diff-banner-btn accept"
-                      type="button"
-                      disabled={reviewLocked}
-                    >
-                      {t.app.diffReview.acceptAll}
-                    </button>
-                    <button 
-                      onClick={handleRejectAllDiffs} 
-                      className="diff-banner-btn reject"
-                      type="button"
-                      disabled={reviewLocked}
-                    >
-                      {t.app.diffReview.rejectAll}
-                    </button>
-                  </div>
-                </div>
+                  {hasPendingDiffs && (
+                    <div className="diff-review-banner">
+                      <span className="diff-banner-text">{t.app.diffReview.title}</span>
+                      <div className="diff-banner-actions">
+                        <button 
+                          onClick={handleAcceptAllDiffs} 
+                          className="diff-banner-btn accept"
+                          type="button"
+                          disabled={reviewLocked}
+                        >
+                          {t.app.diffReview.acceptAll}
+                        </button>
+                        <button 
+                          onClick={handleRejectAllDiffs} 
+                          className="diff-banner-btn reject"
+                          type="button"
+                          disabled={reviewLocked}
+                        >
+                          {t.app.diffReview.rejectAll}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </CanvasBanners>
               )}
 
               <div className="canvas-editor-container">
-                {documents.map(doc => {
-                  const isActive = doc.id === activeDocumentId
-                  if (!isActive) return null
-                  
-                  // Show loading skeleton if content not yet loaded from server
-                  if (doc.contentLoaded === false && doc.content === '') {
-                    return (
-                      <div key={doc.id} style={{ 
-                        display: 'flex', 
-                        flexDirection: 'column',
-                        justifyContent: 'center', 
-                        alignItems: 'center',
-                        height: '100%',
-                        flex: 1, /* fills the column in page-scroll mode, where 100% of auto is 0 */
-                        gap: '1rem',
-                        color: 'var(--text-muted)' 
-                      }}>
-                        <div className="loading-spinner" style={{ width: 32, height: 32 }} />
-                        <span>Loading chapter content...</span>
-                      </div>
-                    )
-                  }
-
-                  return (
-                    <div 
-                      key={doc.id} 
-                      style={{ height: rootScroll ? 'auto' : '100%', width: '100%' }}
-                    >
-                      <Editor 
-                        isActive={true}
-                        rootScroll={rootScroll}
-                        documentId={doc.id}
-                        content={doc.content} 
-                        onChange={(html) => handleEditorChangeFor(doc.id, html)}
-                      />
-                    </div>
-                  )
-                })}
+                {/* Keyed by chapter id on both branches: a chapter switch
+                    remounts the Editor, and the skeleton's div is reused when
+                    its text arrives. */}
+                {openDoc && (openDoc.contentLoaded === false && openDoc.content === '' ? (
+                  // Loading skeleton while the content is not yet loaded from the server
+                  <div key={openDoc.id} style={{ 
+                    display: 'flex', 
+                    flexDirection: 'column',
+                    justifyContent: 'center', 
+                    alignItems: 'center',
+                    height: '100%',
+                    flex: 1, /* fills the column in page-scroll mode, where 100% of auto is 0 */
+                    gap: '1rem',
+                    color: 'var(--text-muted)' 
+                  }}>
+                    <div className="loading-spinner" style={{ width: 32, height: 32 }} />
+                    <span>Loading chapter content...</span>
+                  </div>
+                ) : (
+                  <div 
+                    key={openDoc.id} 
+                    style={{ height: rootScroll ? 'auto' : '100%', width: '100%' }}
+                  >
+                    <Editor 
+                      rootScroll={rootScroll}
+                      documentId={openDoc.id}
+                      content={openDoc.content} 
+                      onChange={(html) => handleEditorChangeFor(openDoc.id, html)}
+                    />
+                  </div>
+                ))}
               </div>
 
 
@@ -586,7 +593,7 @@ function App() {
             </div>
 
             {/* Version History Sidebar Drawer */}
-            <VersionHistorySidebar isHistoryOpen={isHistoryOpen} onClose={() => setIsHistoryOpen(false)} />
+            <VersionHistorySidebar isHistoryOpen={isHistoryOpen} onClose={closeHistory} />
           </section>
       </main>
 
@@ -594,7 +601,7 @@ function App() {
       <Suspense fallback={null}>
         <SettingsModal 
           isOpen={isSettingsOpen} 
-          onClose={() => setIsSettingsOpen(false)} 
+          onClose={closeSettings} 
         />
       </Suspense>
 
@@ -602,7 +609,7 @@ function App() {
       <Suspense fallback={null}>
         <ImageGenerationModal
           isOpen={isImageGenOpen}
-          onClose={() => setIsImageGenOpen(false)}
+          onClose={closeImageGen}
           initialPrompt={imageGenInitialPrompt}
           documentContext={documentPlainTextContext}
           onInsertImage={handleInsertGeneratedImage}

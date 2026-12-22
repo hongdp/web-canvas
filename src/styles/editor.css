@@ -61,6 +61,50 @@
   margin-bottom: 0.5rem;
 }
 
+/* Tables (docs/features/tables.md): ruled cells; a wide one scrolls on its own. */
+.ProseMirror table {
+  border-collapse: collapse;
+  table-layout: auto;
+  width: 100%;
+  margin: 1.5rem 0;
+  display: block;
+  overflow-x: auto;
+}
+
+.ProseMirror th,
+.ProseMirror td {
+  border: 1px solid var(--border-color);
+  padding: 0.4rem 0.75rem;
+  vertical-align: top;
+  min-width: 4rem;
+  position: relative;
+}
+
+.ProseMirror th {
+  background-color: var(--bg-tertiary);
+  font-weight: 600;
+  text-align: left;
+}
+
+.ProseMirror th p,
+.ProseMirror td p {
+  margin-bottom: 0.25rem;
+}
+
+.ProseMirror th p:last-child,
+.ProseMirror td p:last-child {
+  margin-bottom: 0;
+}
+
+/* prosemirror-tables marks a multi-cell selection with this class. */
+.ProseMirror .selectedCell::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-color: var(--accent-glow);
+  pointer-events: none;
+}
+
 .ProseMirror blockquote {
   border-left: 4px solid var(--accent);
   padding-left: 1.25rem;
@@ -136,24 +180,4 @@
 
 [data-theme="light"] .ProseMirror .blurred-selection-highlight {
   background-color: rgba(0, 0, 0, 0.1);
-}
-
-/* Diff Styling Classes */
-.diff-added {
-  background-color: var(--diff-add-bg);
-  color: var(--diff-add-text);
-  text-decoration: none;
-  padding: 0 2px;
-  border-radius: 2px;
-  border-bottom: 1px solid var(--diff-add-text);
-}
-
-.diff-removed {
-  background-color: var(--diff-remove-bg);
-  color: var(--diff-remove-text);
-  text-decoration: line-through;
-  padding: 0 2px;
-  border-radius: 2px;
-  border-bottom: 1px solid var(--diff-remove-text);
-  opacity: 0.7;
 }

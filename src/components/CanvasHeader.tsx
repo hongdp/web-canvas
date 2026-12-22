@@ -1,15 +1,25 @@
-import { useRef, useState } from 'react'
+import { memo, useRef, useState } from 'react'
 import { History, Cloud, CloudOff, CloudUpload, Wand2, RefreshCw, Save, Download, BookOpen, Sparkles } from 'lucide-react'
+import { useShallow } from 'zustand/react/shallow'
 import { useAppStore } from '../store/useAppStore'
 import type { CanvasDocument } from '../store/useAppStore'
 import { useTranslation } from '../i18n'
 import { exportDocument } from '../utils/export'
 import { headerRenameCommit, headingUnderReview } from '../utils/titleSync'
 import { polishOffered } from '../utils/runDefaults'
+import type { LayoutMode } from '../utils/layoutMode'
+
+type ExportFormat = Parameters<typeof exportDocument>[0]
+
+const EXPORT_FORMATS: { format: ExportFormat; label: string }[] = [
+  { format: 'html', label: 'HTML (.html)' },
+  { format: 'markdown', label: 'Markdown (.md)' },
+  { format: 'txt', label: 'Plain Text (.txt)' },
+]
 
 interface CanvasHeaderProps {
   activeDoc: Pick<CanvasDocument, 'title' | 'content'>
-  layoutMode: 'desktop' | 'portrait' | 'landscape' | 'tablet-square'
+  layoutMode: LayoutMode
   saveStatus: 'saved' | 'unsaved'
   forceSave: () => void
   triggerUnsaved: () => void
@@ -24,7 +34,7 @@ interface CanvasHeaderProps {
  * the export dropdown). Extracted from App.tsx unchanged (same DOM/classes);
  * save-status state stays in App because the editor and chat flows drive it.
  */
-export function CanvasHeader({
+function CanvasHeaderImpl({
   activeDoc,
   layoutMode,
   saveStatus,
@@ -36,7 +46,6 @@ export function CanvasHeader({
 }: CanvasHeaderProps) {
   const { t } = useTranslation()
   const {
-    documents,
     updateActiveDocument,
     isStreaming,
     selectedText,
@@ -47,7 +56,18 @@ export function CanvasHeader({
     requestPolish,
     activeProvider,
     providerConfigs
-  } = useAppStore()
+  } = useAppStore(useShallow(s => ({
+    updateActiveDocument: s.updateActiveDocument,
+    isStreaming: s.isStreaming,
+    selectedText: s.selectedText,
+    bookTitle: s.bookTitle,
+    serverSaveStatus: s.serverSaveStatus,
+    syncToServer: s.syncToServer,
+    activeDocumentId: s.activeDocumentId,
+    requestPolish: s.requestPolish,
+    activeProvider: s.activeProvider,
+    providerConfigs: s.providerConfigs,
+  })))
 
   const [isExportDropdownOpen, setIsExportDropdownOpen] = useState(false)
   // The title IS the leading <h1> (utils/titleSync); while that heading has a change
@@ -58,10 +78,27 @@ export function CanvasHeader({
   // chapter's mismatched <h1> (nothing is migrated, utils/titleSync).
   const titleAtFocus = useRef<string | null>(null)
 
-  // Export document handler
-  const handleExport = (format: 'html' | 'markdown' | 'txt', exportAll: boolean) => {
-    exportDocument(format, exportAll, documents, activeDoc, bookTitle)
+  // Export document handler. The book's chapters are read at the click: this
+  // header shows none of them, so it does not subscribe to the list.
+  const handleExport = (format: ExportFormat, exportAll: boolean) => {
+    exportDocument(format, exportAll, useAppStore.getState().documents, activeDoc, bookTitle)
   }
+
+  // One menu entry per format, for the open chapter or for the whole book.
+  const exportButtons = (exportAll: boolean) => EXPORT_FORMATS.map(({ format, label }) => (
+    <button
+      key={format}
+      onClick={() => {
+        handleExport(format, exportAll)
+        setIsExportDropdownOpen(false)
+      }}
+      className="dropdown-item"
+      type="button"
+      style={{ paddingLeft: '12px' }}
+    >
+      {label}
+    </button>
+  ))
 
   return (
     <div className="canvas-header">
@@ -267,76 +304,12 @@ export function CanvasHeader({
               }}
             >
               <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', padding: '4px 8px', fontWeight: 600 }}>Active Chapter</div>
-              <button
-                onClick={() => {
-                  handleExport('html', false)
-                  setIsExportDropdownOpen(false)
-                }}
-                className="dropdown-item"
-                type="button"
-                style={{ paddingLeft: '12px' }}
-              >
-                HTML (.html)
-              </button>
-              <button
-                onClick={() => {
-                  handleExport('markdown', false)
-                  setIsExportDropdownOpen(false)
-                }}
-                className="dropdown-item"
-                type="button"
-                style={{ paddingLeft: '12px' }}
-              >
-                Markdown (.md)
-              </button>
-              <button
-                onClick={() => {
-                  handleExport('txt', false)
-                  setIsExportDropdownOpen(false)
-                }}
-                className="dropdown-item"
-                type="button"
-                style={{ paddingLeft: '12px' }}
-              >
-                Plain Text (.txt)
-              </button>
+              {exportButtons(false)}
 
               <div style={{ height: '1px', backgroundColor: 'var(--border-color)', margin: '4px 0' }} />
 
               <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', padding: '4px 8px', fontWeight: 600 }}>All Chapters (Combined)</div>
-              <button
-                onClick={() => {
-                  handleExport('html', true)
-                  setIsExportDropdownOpen(false)
-                }}
-                className="dropdown-item"
-                type="button"
-                style={{ paddingLeft: '12px' }}
-              >
-                HTML (.html)
-              </button>
-              <button
-                onClick={() => {
-                  handleExport('markdown', true)
-                  setIsExportDropdownOpen(false)
-                }}
-                className="dropdown-item"
-                type="button"
-                style={{ paddingLeft: '12px' }}
-              >
-                Markdown (.md)
-              </button>
-              <button
-                onClick={() => {
-                  handleExport('txt', true)
-                  setIsExportDropdownOpen(false)
-                }}
-                className="dropdown-item"
-                type="button"
-                style={{ paddingLeft: '12px' }}
-              >
-                Plain Text (.txt)
-              </button>
+              {exportButtons(true)}
             </div>
           )}
         </div>
@@ -344,3 +317,7 @@ export function CanvasHeader({
     </div>
   )
 }
+
+// memo() around a named declaration, not an inline function: the react-hooks
+// lint rules do not look inside a component written as memo(function …).
+export const CanvasHeader = memo(CanvasHeaderImpl)

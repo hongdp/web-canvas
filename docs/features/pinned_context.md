@@ -65,7 +65,8 @@ chapters those are.
 - **An open pinned chapter keeps its place** (§2.1, added the same day).
   Opening a pinned chapter used to drop it from the ledger (the tail holds
   the open chapter) and closing it re-added it: two cache misses for a look
-  at the outline. Now `planLedgerTurn`'s `keepIds` keeps its entry — position
+  at the outline. Now `plan_ledger_turn`'s `keepIds` option
+  (`wc_text/context_ledger.py`) keeps its entry — position
   and bytes — while it is open, edited or not. When it was edited while
   open, the tail's header says so: "Its copy under REFERENCED CHAPTERS is
   older: this is its current text", so the model edits against the tail.

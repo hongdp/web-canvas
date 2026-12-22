@@ -57,6 +57,13 @@
      null
     ],
     "output": "markup"
+   },
+   {
+    "input": [
+     "fireworks",
+     null
+    ],
+    "output": "tools"
    }
   ]
  }

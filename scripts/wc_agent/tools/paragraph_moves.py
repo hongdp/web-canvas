@@ -15,20 +15,20 @@ Fix: the server moves the HTML itself. `copy_paragraphs` copies or moves a
 """
 import html as html_lib
 import re
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from wc_text.chapters import cite_chapter
 from wc_text.jsstr import js_trim
-from wc_text.paragraphs import anchor_matches, apply_paragraph_edits, chapter_chars, numbered_paragraph_spans
+from wc_text.paragraphs import apply_paragraph_edits, chapter_chars, numbered_paragraph_spans
 from wc_text.text import is_blank_content, strip_blank_paragraphs
 
 from ..registry import Tool
 from ..types import ToolContext, result
-from .document_writes import (_claim_new_chapter, commit_doc, doc_state, drop_empty_lists, edited_meanwhile, resolve_target,
-                              touch, user_edited)
+from .book_reads import _parse_range
+from .chapter_state import claim_new_chapter, commit_doc, doc_state, edited_meanwhile, position_as_seen, resolve_target, touch, user_edited
+from .document_writes import anchor_ok, drop_empty_lists, own_anchor
 from .plan import PLAN_DONE_PARAMETER, plan_done_arg, with_plan_done
 
-_IMAGE_ANCHOR = re.compile(r"^\[?image\]?$", re.I)
 _ATTACHMENT_REF = re.compile(r"^(?:A|附件)\s*\d+$", re.I)
 
 
@@ -41,32 +41,8 @@ def _number(raw: Any) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
-def _range_of(raw: Any) -> Optional[List[int]]:
-    """"12-40", "12", 12 → [12, 40] / [12, 12]."""
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        n = _number(raw)
-        return [n, n] if n else None
-    m = re.match(r"^\s*¶?\s*(\d+)\s*(?:[-–—~～到至]\s*¶?\s*(\d+))?\s*$", str(raw if raw is not None else ""))
-    if not m:
-        return None
-    first, last = int(m.group(1)), int(m.group(2) or m.group(1))
-    return [first, last] if 1 <= first <= last else None
-
-
 def _text(v: Any) -> str:
     return v if isinstance(v, str) else ""
-
-
-def own_anchor(span: Dict[str, Any]) -> str:
-    """An anchor that matches this paragraph as it is now (for paragraphs the model did not name)."""
-    return "[image]" if span["kind"] == "image" else span["text"][:24]
-
-
-def _anchor_ok(span: Dict[str, Any], anchor: str) -> bool:
-    anchor = js_trim(anchor)
-    if not anchor:
-        return False
-    return anchor_matches(span["text"], anchor) or (span["kind"] == "image" and bool(_IMAGE_ANCHOR.match(anchor)))
 
 
 def _shown(span: Dict[str, Any]) -> str:
@@ -76,16 +52,22 @@ def _shown(span: Dict[str, Any]) -> str:
 
 def checked_range(spans: List[Dict[str, Any]], first: int, last: int, first_anchor: str, last_anchor: str) -> Union[List[Dict[str, Any]], str]:
     """The spans ¶first..¶last, once both ends read as the model said; else why not."""
+    if first > len(spans):
+        return f"the chapter has {len(spans)} paragraphs; there is no ¶{first}"
     if last > len(spans):
         return f"the chapter has {len(spans)} paragraphs, not {last}"
     if not js_trim(first_anchor):
         return f"starts_with is empty — give the first words of ¶{first} as you read it"
-    if not _anchor_ok(spans[first - 1], first_anchor):
+    if not anchor_ok(spans[first - 1], first_anchor):
         return f"¶{first} does not start with what you gave; it now reads: {_shown(spans[first - 1])}"
     if last != first:
+        # A range that ends at the chapter's last ¶ needs no second anchor: the count already pins its end
+        # (a live merge moved four whole chapters and lost a step to this refusal).
+        if not js_trim(last_anchor) and last == len(spans):
+            return spans[first - 1:last]
         if not js_trim(last_anchor):
             return f"last_starts_with is empty — give the first words of ¶{last} (the range's last paragraph) as you read it"
-        if not _anchor_ok(spans[last - 1], last_anchor):
+        if not anchor_ok(spans[last - 1], last_anchor):
             return f"¶{last} does not start with what you gave; it now reads: {_shown(spans[last - 1])}"
     return spans[first - 1:last]
 
@@ -122,24 +104,14 @@ def _insert_edit(spans: List[Dict[str, Any]], after: Optional[int], anchor: str,
         return {"paragraph": 1, "action": "insert_before", "startsWith": own_anchor(spans[0]), "html": blocks}
     if after > len(spans):
         return f"the destination has {len(spans)} paragraphs, not {after}"
-    if not _anchor_ok(spans[after - 1], anchor):
+    if not anchor_ok(spans[after - 1], anchor):
         return (f"after_starts_with must be the first words of ¶{after} of the destination; it now reads: {_shown(spans[after - 1])}"
                 if js_trim(anchor) else f"after_starts_with is empty — give the first words of ¶{after} of the destination as you read it")
     return {"paragraph": after, "action": "insert_after", "startsWith": anchor, "html": blocks}
 
 
-# ── copy_paragraphs ──────────────────────────────────────────────────────────
-
-def _copy_parse(raw: Optional[Dict[str, Any]]) -> Union[Dict[str, Any], str]:
-    if raw is None:
-        return "its arguments could not be parsed"
-    rng = _range_of(raw.get("paragraphs"))
-    if rng is None:
-        return 'paragraphs must be a ¶ number or a range like "12-40"'
-    new_title = js_trim(_text(raw.get("new_chapter")))
-    to = raw.get("to_chapter")
-    if not new_title and (to is None or js_trim(str(to)) == ""):
-        return "name the destination: to_chapter (an existing chapter) or new_chapter (a title for a new one)"
+def placement_args(raw: Dict[str, Any]) -> Union[Tuple[Optional[int], Optional[int]], str]:
+    """A write's after_paragraph and after_chapter as numbers (None: not given), or what is wrong with them."""
     after = raw.get("after_paragraph")
     after_n = None if after is None or (isinstance(after, str) and not js_trim(after)) else _number(after)
     if after is not None and after_n is None and not (isinstance(after, str) and not js_trim(after)):
@@ -148,8 +120,32 @@ def _copy_parse(raw: Optional[Dict[str, Any]]) -> Union[Dict[str, Any], str]:
     after_chapter_n = None if after_chapter is None else _number(after_chapter)
     if after_chapter is not None and after_chapter_n is None:
         return "after_chapter must be a chapter's position in the CHAPTER INDEX (0 = before the first)"
-    return {"from": raw.get("from_chapter"), "first": rng[0], "last": rng[1],
-            "startsWith": _text(raw.get("starts_with")), "lastStartsWith": _text(raw.get("last_starts_with")),
+    return after_n, after_chapter_n
+
+
+# ── copy_paragraphs ──────────────────────────────────────────────────────────
+
+def _copy_parse(raw: Optional[Dict[str, Any]]) -> Union[Dict[str, Any], str]:
+    if raw is None:
+        return "its arguments could not be parsed"
+    # through_starts_with (edit_paragraphs' name for the range's last anchor) is taken as last_starts_with.
+    # The same range forms read takes ("12", "12-40", "81-" to the end, "-15"): copy_paragraphs had its
+    # own parser without an open end, and a live split of a long chapter was refused call after call on an open range.
+    rng = _parse_range(raw.get("paragraphs"))
+    if isinstance(rng, str):
+        return rng
+    if rng is None:
+        return 'paragraphs must be a ¶ number or a range like "12-40" (or "81-" to the end)'
+    new_title = js_trim(_text(raw.get("new_chapter")))
+    to = raw.get("to_chapter")
+    if not new_title and (to is None or js_trim(str(to)) == ""):
+        return "name the destination: to_chapter (an existing chapter) or new_chapter (a title for a new one)"
+    placement = placement_args(raw)
+    if isinstance(placement, str):
+        return placement
+    after_n, after_chapter_n = placement
+    return {"from": raw.get("from_chapter"), "first": rng["from"], "last": rng["to"],
+            "startsWith": _text(raw.get("starts_with")), "lastStartsWith": _text(raw.get("last_starts_with")) or _text(raw.get("through_starts_with")),
             "to": to, "newChapter": new_title, "after": after_n, "afterStartsWith": _text(raw.get("after_starts_with")),
             "afterChapter": after_chapter_n, "move": raw.get("move") is not False, "planDone": plan_done_arg(raw)}
 
@@ -173,6 +169,11 @@ def _attachment_of(ref: Any, ctx: ToolContext) -> Optional[Dict[str, Any]]:
 _ATTACHMENT_IMAGE = re.compile(r"^\[image (\d+)(?::[^\]]*)?\]$")
 
 
+def image_block(img: Dict[str, Any]) -> str:
+    """A fetched or kept picture ({dataUrl, alt}) as a paragraph of its own."""
+    return f'<p><img src="{html_lib.escape(img["dataUrl"], quote=True)}" alt="{html_lib.escape(img.get("alt") or "", quote=True)}"></p>'
+
+
 def attachment_blocks(paragraphs: List[str], images: Optional[Dict[int, Dict[str, Any]]] = None) -> str:
     """An attachment's paragraphs as chapter HTML: an "[image N]" whose picture the attachment kept (web_save) becomes that picture."""
     out: List[str] = []
@@ -180,10 +181,26 @@ def attachment_blocks(paragraphs: List[str], images: Optional[Dict[int, Dict[str
         m = _ATTACHMENT_IMAGE.match(p)
         img = (images or {}).get(int(m.group(1))) if m else None
         if img and img.get("dataUrl"):
-            out.append(f'<p><img src="{html_lib.escape(img["dataUrl"], quote=True)}" alt="{html_lib.escape(img.get("alt") or "", quote=True)}"></p>')
+            out.append(image_block(img))
         else:
             out.append(f"<p>{html_lib.escape(p, quote=False)}</p>")
     return "".join(out)
+
+
+def _with_blocks(dest_html: str, dest_ref: Dict[str, Any], args: Dict[str, Any], blocks: str, verb: str) -> Union[str, Dict[str, Any]]:
+    """An existing destination chapter's HTML with the blocks put where the call said, or the refusal (a result)."""
+    dest_spans = numbered_paragraph_spans(dest_html)
+    if dest_spans is None:
+        return _fail(f"{cite_chapter(dest_ref)}'s HTML could not be split into paragraphs reliably; put the paragraphs elsewhere.")
+    insert = _insert_edit(dest_spans, args["after"], args["afterStartsWith"], blocks)
+    if isinstance(insert, str):
+        return _fail(f"{verb} into {cite_chapter(dest_ref)}: {insert}. Nothing was changed.")
+    if insert is None:
+        return blocks
+    outcome = apply_paragraph_edits(dest_html, [insert])
+    if not outcome["ok"] or outcome["skipped"]:
+        return _fail(f"{verb} into {cite_chapter(dest_ref)}: {outcome.get('error') or '; '.join(outcome['skipped'])}. Nothing was changed.")
+    return outcome["html"]
 
 
 async def _copy_write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
@@ -204,7 +221,6 @@ async def _copy_write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
         if dest_ref["isStart"] and ctx.run.selection_attempted and dest_ref["id"] != source["id"]:
             return _fail(f"{cite_chapter(dest_ref)} has a selection rewrite in this turn; put the paragraphs elsewhere.")
         ids.append(dest_ref["id"])
-    await ctx.document.ensure_loaded(list(dict.fromkeys(ids)))
     for doc_id in dict.fromkeys(ids):
         if user_edited(ctx, doc_id):
             target = source if doc_id == source["id"] else dest_ref
@@ -214,6 +230,8 @@ async def _copy_write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     src_spans = numbered_paragraph_spans(src_state.html)
     if src_spans is None:
         return _fail(f"{cite_chapter(source)}'s HTML could not be split into paragraphs reliably; edit it with edit_document instead.")
+    if args["last"] is None:  # "81-": to the chapter's end
+        args["last"] = max(len(src_spans), args["first"])
     chosen = checked_range(src_spans, args["first"], args["last"], args["startsWith"], args["lastStartsWith"])
     if isinstance(chosen, str):
         return _fail(f"{verb} from {cite_chapter(source)}: {chosen}. Nothing was changed.")
@@ -250,19 +268,9 @@ async def _copy_write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
             return _fail(f'A chapter titled "{args["newChapter"]}" already exists and has text; give the new chapter a title no chapter has, or name it with to_chapter.')
     else:
         dest_state = doc_state(ctx, dest_ref)
-        dest_spans = numbered_paragraph_spans(dest_state.html)
-        if dest_spans is None:
-            return _fail(f"{cite_chapter(dest_ref)}'s HTML could not be split into paragraphs reliably; put the paragraphs elsewhere.")
-        insert = _insert_edit(dest_spans, args["after"], args["afterStartsWith"], blocks)
-        if isinstance(insert, str):
-            return _fail(f"{verb} into {cite_chapter(dest_ref)}: {insert}. Nothing was changed.")
-        if insert is None:
-            new_dest_html = blocks
-        else:
-            outcome = apply_paragraph_edits(dest_state.html, [insert])
-            if not outcome["ok"] or outcome["skipped"]:
-                return _fail(f"{verb} into {cite_chapter(dest_ref)}: {outcome.get('error') or '; '.join(outcome['skipped'])}. Nothing was changed.")
-            new_dest_html = outcome["html"]
+        new_dest_html = _with_blocks(dest_state.html, dest_ref, args, blocks, verb)
+        if isinstance(new_dest_html, dict):
+            return new_dest_html
     new_src_html = None
     if args["move"]:
         outcome = apply_paragraph_edits(src_state.html, _deletes(chosen))
@@ -271,10 +279,10 @@ async def _copy_write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
         new_src_html = drop_empty_lists(strip_blank_paragraphs(outcome["html"]))
 
     if args["newChapter"]:
-        dest_ref = _claim_new_chapter(args["newChapter"], ctx)
+        dest_ref = claim_new_chapter(args["newChapter"], ctx)
         if isinstance(dest_ref, str):
             return _fail(dest_ref)
-        position = args["afterChapter"] if args["afterChapter"] is not None else source["number"]
+        position = position_as_seen(args["afterChapter"], ctx) if args["afterChapter"] is not None else source["number"]
         ctx.document.move(dest_ref["id"], position)
         number = next(i for i, c in enumerate(ctx.document.chapters()) if c["id"] == dest_ref["id"]) + 1
         dest_ref = {**dest_ref, "number": number}
@@ -283,6 +291,8 @@ async def _copy_write(args: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
     dest_state.html = strip_blank_paragraphs(new_dest_html)
     dest_state.dirty = True
     commit_doc(ctx, dest_ref, dest_state)
+    if not args["newChapter"] and dest_ref["id"] != source["id"]:
+        ctx.run.opaque_writes.add(dest_ref["id"])
     touch(ctx, dest_ref, "created" if args["newChapter"] else "edits", 1, 0)
     if new_src_html is not None:
         # The source keeps its number unless the new chapter went in ahead of it.
@@ -315,15 +325,15 @@ copy_paragraphs_tool = Tool(
         "Use it to split a chapter (move ¶n to the end into new_chapter, placed after it), merge chapters, move a scene, or copy a passage as a draft. "
         "Never re-type existing text to move it: this is one call, and the text cannot change on the way. "
         "from_chapter may be an attachment (A1…, e.g. pages web_save stored): its paragraphs are copied into a chapter, the attachment left as it is. "
-        "Source: from_chapter, paragraphs (\"12\" or \"12-40\"), starts_with (the first words of the first) and last_starts_with (of the last). "
+        "Source: from_chapter, paragraphs (\"12\", \"12-40\", or \"81-\" to the end), starts_with (the first words of the first) and last_starts_with (of the last, unless the range ends at the chapter's end). "
         "Destination: to_chapter (an existing chapter, the same one included) with after_paragraph (its ¶ number; 0 = at the start; omit = at the end) and "
         "after_starts_with (the first words of that ¶), or new_chapter (a title) with after_chapter (its position in the CHAPTER INDEX; 0 = first; omit = right after the source). "
         "move=false copies and leaves the source as it is; the default moves. Each change is a reviewable diff."),
     parameters={"type": "object", "properties": {
         "from_chapter": {"type": "string", "description": "The source chapter's position in the CHAPTER INDEX (#n) or exact title (default: the active chapter), or an attachment (A1)."},
-        "paragraphs": {"type": "string", "description": 'The ¶ range, as grep or read numbered it: "12" or "12-40".'},
+        "paragraphs": {"type": "string", "description": 'The ¶ range, as grep or read numbered it: "12", "12-40", or "81-" for ¶81 to the end.'},
         "starts_with": {"type": "string", "description": "The first words of the range's first paragraph."},
-        "last_starts_with": {"type": "string", "description": "The first words of the range's last paragraph (not needed for one paragraph)."},
+        "last_starts_with": {"type": "string", "description": "The first words of the range's last paragraph (not needed for one paragraph, or when the range ends at the chapter's last paragraph)."},
         "to_chapter": {"type": "string", "description": "An existing chapter to put them in (#n or exact title)."},
         "after_paragraph": {"type": "integer", "description": "Put them after this ¶ of the destination; 0 = at its start; omit = at its end."},
         "after_starts_with": {"type": "string", "description": "The first words of the destination ¶ named by after_paragraph."},
@@ -341,6 +351,8 @@ async def _copy_from_attachment(args: Dict[str, Any], ctx: ToolContext, attachme
     label = f'{attachment["ref"]} "{attachment["name"]}"'
     paragraphs = await ctx.attachments.paragraphs(attachment["id"])
     spans = [{"number": i + 1, "kind": "text", "text": p} for i, p in enumerate(paragraphs)]
+    if args["last"] is None:  # "81-": to the attachment's end
+        args["last"] = max(len(spans), args["first"])
     chosen = checked_range(spans, args["first"], args["last"], args["startsWith"], args["lastStartsWith"])
     if isinstance(chosen, str):
         return _fail(f"copy from {label}: {chosen}. Nothing was changed.")
@@ -354,11 +366,11 @@ async def _copy_from_attachment(args: Dict[str, Any], ctx: ToolContext, attachme
         existing = next((c for c in ctx.document.chapters() if js_trim(c["title"]) == args["newChapter"]), None)
         if existing and not is_blank_content(existing["content"]):
             return _fail(f'A chapter titled "{args["newChapter"]}" already exists and has text; give the new chapter a title no chapter has, or name it with to_chapter.')
-        dest_ref = _claim_new_chapter(args["newChapter"], ctx)
+        dest_ref = claim_new_chapter(args["newChapter"], ctx)
         if isinstance(dest_ref, str):
             return _fail(dest_ref)
         if args["afterChapter"] is not None:
-            ctx.document.move(dest_ref["id"], args["afterChapter"])
+            ctx.document.move(dest_ref["id"], position_as_seen(args["afterChapter"], ctx))
         dest_ref = {**dest_ref, "number": next(i for i, c in enumerate(ctx.document.chapters()) if c["id"] == dest_ref["id"]) + 1}
         dest_state = doc_state(ctx, dest_ref)
         new_html = blocks
@@ -368,26 +380,17 @@ async def _copy_from_attachment(args: Dict[str, Any], ctx: ToolContext, attachme
             return _fail(dest_ref)
         if dest_ref["isStart"] and ctx.run.selection_attempted:
             return _fail(f"{cite_chapter(dest_ref)} has a selection rewrite in this turn; put the paragraphs elsewhere.")
-        await ctx.document.ensure_loaded([dest_ref["id"]])
         if user_edited(ctx, dest_ref["id"]):
             return edited_meanwhile(ctx, dest_ref)
         dest_state = doc_state(ctx, dest_ref)
-        dest_spans = numbered_paragraph_spans(dest_state.html)
-        if dest_spans is None:
-            return _fail(f"{cite_chapter(dest_ref)}'s HTML could not be split into paragraphs reliably; put the paragraphs elsewhere.")
-        insert = _insert_edit(dest_spans, args["after"], args["afterStartsWith"], blocks)
-        if isinstance(insert, str):
-            return _fail(f"copy into {cite_chapter(dest_ref)}: {insert}. Nothing was changed.")
-        if insert is None:
-            new_html = blocks
-        else:
-            outcome = apply_paragraph_edits(dest_state.html, [insert])
-            if not outcome["ok"] or outcome["skipped"]:
-                return _fail(f"copy into {cite_chapter(dest_ref)}: {outcome.get('error') or '; '.join(outcome['skipped'])}. Nothing was changed.")
-            new_html = outcome["html"]
+        new_html = _with_blocks(dest_state.html, dest_ref, args, blocks, "copy")
+        if isinstance(new_html, dict):
+            return new_html
     dest_state.html = strip_blank_paragraphs(new_html)
     dest_state.dirty = True
     commit_doc(ctx, dest_ref, dest_state)
+    if not args["newChapter"]:
+        ctx.run.opaque_writes.add(dest_ref["id"])
     touch(ctx, dest_ref, "created" if args["newChapter"] else "edits", 1, 0)
     where = (f"a NEW chapter {cite_chapter(dest_ref)} at #{dest_ref['number']} (the chapters after it moved down by one)" if args["newChapter"] else
              f"{'the start' if args['after'] == 0 else 'the end' if args['after'] is None else 'after ¶' + str(args['after'])} of {cite_chapter(dest_ref)} "

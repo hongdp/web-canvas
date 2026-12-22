@@ -1,10 +1,14 @@
-"""Port of src/utils/llmContext.ts — plain text, display artifacts, references, the history budget."""
+"""Plain text, display artifacts, references, the history budget (Python-owned; formerly src/utils/llmContext.ts)."""
 import re
 from typing import Iterable, List, Optional, Sequence
 
+from .jsstr import js_trim as _js_trim
+from .paragraphs import table_text
+
 
 def html_to_plain_text(html: str) -> str:
-    """htmlToPlainText: block boundaries become newlines, entities decoded."""
+    """htmlToPlainText: block boundaries become newlines, entities decoded; a table as its rows ("| a | b |")."""
+    html = re.sub(r"<table\b[\s\S]*?</table\s*>", lambda m: "<p>" + table_text(m.group(0)).replace("<", "&lt;") + "</p>", html, flags=re.I)
     out = re.sub(r"<(?:br|hr)\s*/?>", "\n", html, flags=re.I)
     out = re.sub(r"</(?:p|h[1-6]|li|blockquote|div|tr|pre)>", "\n", out, flags=re.I)
     out = re.sub(r"<li\b[^>]*>", "- ", out, flags=re.I)
@@ -14,9 +18,6 @@ def html_to_plain_text(html: str) -> str:
     out = re.sub(r"[ \t]+\n", "\n", out)
     out = re.sub(r"\n{3,}", "\n\n", out)
     return _js_trim(out)
-
-
-from .jsstr import js_trim as _js_trim  # noqa: E402 — the ports import the trim from here
 
 
 def strip_chat_display_artifacts(content: str) -> str:

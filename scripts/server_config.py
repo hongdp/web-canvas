@@ -10,6 +10,7 @@ this directory on sys.path.
 import os
 import re
 import json
+import stat
 import argparse
 from fastapi import HTTPException
 
@@ -45,10 +46,39 @@ def load_json_file(file_path: str) -> dict:
             return {}
     return {}
 
+def write_json_atomic(file_path: str, data, **dump_kwargs) -> None:
+    """Write `data` as JSON to `file_path`, replacing the file in one step.
+
+    Problem: a file rewritten in place (open "w" + dump) is truncated first,
+    so a crash or a full disk mid-write leaves it cut off — and a reader can
+    catch it half-written. For users.json that reads back as "no accounts",
+    and the next registration then saves a file holding only the new one.
+    Fix: write a temporary file beside it and rename it over the old one;
+    os.replace is atomic on the same filesystem, so a reader sees the old
+    file or the new one, never a mix.
+
+    What an in-place write kept is kept: the existing file's permission bits
+    (users.json holds password hashes; an operator may have made it 0600) and
+    a symlinked path (the file it points to is the one replaced).
+    """
+    target = os.path.realpath(file_path)
+    tmp_path = f"{target}.tmp-{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, **dump_kwargs)
+        try:
+            os.chmod(tmp_path, stat.S_IMODE(os.stat(target).st_mode))
+        except OSError:
+            pass  # a new file: the mode open() gave it stands
+        os.replace(tmp_path, target)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
 def save_json_file(file_path: str, data: dict):
     try:
-        with open(file_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        write_json_atomic(file_path, data, indent=2, ensure_ascii=False)
     except Exception as e:
         print(f"[API Server] Error saving file {file_path}: {e}")
 

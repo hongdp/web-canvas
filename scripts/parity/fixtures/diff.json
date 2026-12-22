@@ -148,6 +148,83 @@
      "<p>a</p><ul><li>b</li></ul>"
     ],
     "output": "<p>a</p><ul><li><ins class=\"diff-addition\" data-diff-id=\"diff-1\">b</ins></li></ul>"
+   },
+   {
+    "input": [
+     "<table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p>fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table>",
+     "<table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p>tree fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table>"
+    ],
+    "output": "<table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p><ins class=\"diff-addition\" data-diff-id=\"diff-1\">tree </ins>fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table>"
+   },
+   {
+    "input": [
+     "<table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p>fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table>",
+     "<table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p>fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr><tr><td><p>pear</p></td><td><p>fruit</p></td></tr></tbody></table>"
+    ],
+    "output": "<table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p>fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr><tr data-diff-row=\"insert\" data-diff-id=\"diff-1\"><td><p><ins class=\"diff-addition\" data-diff-id=\"diff-1\">pear</ins></p></td><td><p><ins class=\"diff-addition\" data-diff-id=\"diff-1\">fruit</ins></p></td></tr></tbody></table>"
+   },
+   {
+    "input": [
+     "<table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p>fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table>",
+     "<table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table>"
+    ],
+    "output": "<table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr data-diff-row=\"delete\" data-diff-id=\"diff-1\"><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">apple</del></p></td><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">fruit</del></p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table>"
+   },
+   {
+    "input": [
+     "<table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p>fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table>",
+     "<table><tbody><tr><th><p>name</p></th><th><p>kind</p></th><th><p>color</p></th></tr><tr><td><p>apple</p></td><td><p>fruit</p></td><td><p>red</p></td></tr></tbody></table>"
+    ],
+    "output": "<table><tbody><tr data-diff-row=\"delete\" data-diff-id=\"diff-1\"><th><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">name</del></p></th><th><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">kind</del></p></th></tr><tr data-diff-row=\"delete\" data-diff-id=\"diff-1\"><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">apple</del></p></td><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">fruit</del></p></td></tr><tr data-diff-row=\"delete\" data-diff-id=\"diff-1\"><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">carrot</del></p><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">long</del></p></td><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">root | tuber</del></p></td></tr></tbody></table><table><tbody><tr data-diff-row=\"insert\" data-diff-id=\"diff-2\"><th><p><ins class=\"diff-addition\" data-diff-id=\"diff-2\">name</ins></p></th><th><p><ins class=\"diff-addition\" data-diff-id=\"diff-2\">kind</ins></p></th><th><p><ins class=\"diff-addition\" data-diff-id=\"diff-2\">color</ins></p></th></tr><tr data-diff-row=\"insert\" data-diff-id=\"diff-2\"><td><p><ins class=\"diff-addition\" data-diff-id=\"diff-2\">apple</ins></p></td><td><p><ins class=\"diff-addition\" data-diff-id=\"diff-2\">fruit</ins></p></td><td><p><ins class=\"diff-addition\" data-diff-id=\"diff-2\">red</ins></p></td></tr></tbody></table>"
+   },
+   {
+    "input": [
+     "<p>a</p>",
+     "<p>a</p><table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p>fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table>"
+    ],
+    "output": "<p>a</p><table><tbody><tr data-diff-row=\"insert\" data-diff-id=\"diff-1\"><th><p><ins class=\"diff-addition\" data-diff-id=\"diff-1\">name</ins></p></th><th><p><ins class=\"diff-addition\" data-diff-id=\"diff-1\">kind</ins></p></th></tr><tr data-diff-row=\"insert\" data-diff-id=\"diff-1\"><td><p><ins class=\"diff-addition\" data-diff-id=\"diff-1\">apple</ins></p></td><td><p><ins class=\"diff-addition\" data-diff-id=\"diff-1\">fruit</ins></p></td></tr><tr data-diff-row=\"insert\" data-diff-id=\"diff-1\"><td><p><ins class=\"diff-addition\" data-diff-id=\"diff-1\">carrot</ins></p><p><ins class=\"diff-addition\" data-diff-id=\"diff-1\">long</ins></p></td><td><p><ins class=\"diff-addition\" data-diff-id=\"diff-1\">root | tuber</ins></p></td></tr></tbody></table>"
+   },
+   {
+    "input": [
+     "<p>a</p><table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p>fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table><p>b</p>",
+     "<p>a</p><p>b</p>"
+    ],
+    "output": "<p>a</p><table><tbody><tr data-diff-row=\"delete\" data-diff-id=\"diff-1\"><th><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">name</del></p></th><th><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">kind</del></p></th></tr><tr data-diff-row=\"delete\" data-diff-id=\"diff-1\"><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">apple</del></p></td><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">fruit</del></p></td></tr><tr data-diff-row=\"delete\" data-diff-id=\"diff-1\"><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">carrot</del></p><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">long</del></p></td><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">root | tuber</del></p></td></tr></tbody></table><p>b</p>"
+   },
+   {
+    "input": [
+     "<p>x</p><table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p>fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table>",
+     "<p>y</p><table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p>tree fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table>"
+    ],
+    "output": "<p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">x</del><ins class=\"diff-addition\" data-diff-id=\"diff-1\">y</ins></p><table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p><ins class=\"diff-addition\" data-diff-id=\"diff-2\">tree </ins>fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table>"
+   },
+   {
+    "input": [
+     "<table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p>fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table>",
+     "<table><tr><th>name</th><th>kind</th></tr><tr><td>apple</td><td>fruit</td></tr></table>"
+    ],
+    "output": "<table><tbody><tr><th>name</th><th>kind</th></tr><tr><td>apple</td><td>fruit</td></tr><tr data-diff-row=\"delete\" data-diff-id=\"diff-1\"><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">carrot</del></p><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">long</del></p></td><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">root | tuber</del></p></td></tr></tbody></table>"
+   },
+   {
+    "input": [
+     "<table><tbody><tr><th><p>name</p></th><th><p>kind</p></th></tr><tr><td><p>apple</p></td><td><p>fruit</p></td></tr><tr><td><p>carrot</p><p>long</p></td><td><p>root | tuber</p></td></tr></tbody></table>",
+     "<table><caption>c</caption><tr><td>x</td></tr></table>"
+    ],
+    "output": "<table><tbody><tr data-diff-row=\"delete\" data-diff-id=\"diff-1\"><th><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">name</del></p></th><th><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">kind</del></p></th></tr><tr data-diff-row=\"delete\" data-diff-id=\"diff-1\"><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">apple</del></p></td><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">fruit</del></p></td></tr><tr data-diff-row=\"delete\" data-diff-id=\"diff-1\"><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">carrot</del></p><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">long</del></p></td><td><p><del class=\"diff-deletion\" data-diff-id=\"diff-1\">root | tuber</del></p></td></tr></tbody></table><table><caption><ins class=\"diff-addition\" data-diff-id=\"diff-2\">c</ins></caption><tr><td><ins class=\"diff-addition\" data-diff-id=\"diff-2\">x</ins></td></tr></table>"
+   },
+   {
+    "input": [
+     "<table><tr><td rowspan=\"2\">a</td><td>b</td></tr><tr><td>c</td></tr></table>",
+     "<table><tr><td rowspan=\"2\">a</td><td>b</td></tr><tr><td>c</td></tr><tr><td>d</td><td>e</td></tr></table>"
+    ],
+    "output": "<table><tbody><tr data-diff-row=\"delete\" data-diff-id=\"diff-1\"><td rowspan=\"2\"><del class=\"diff-deletion\" data-diff-id=\"diff-1\">a</del></td><td><del class=\"diff-deletion\" data-diff-id=\"diff-1\">b</del></td></tr><tr data-diff-row=\"delete\" data-diff-id=\"diff-1\"><td><del class=\"diff-deletion\" data-diff-id=\"diff-1\">c</del></td></tr></tbody></table><table><tbody><tr data-diff-row=\"insert\" data-diff-id=\"diff-2\"><td rowspan=\"2\"><ins class=\"diff-addition\" data-diff-id=\"diff-2\">a</ins></td><td><ins class=\"diff-addition\" data-diff-id=\"diff-2\">b</ins></td></tr><tr data-diff-row=\"insert\" data-diff-id=\"diff-2\"><td><ins class=\"diff-addition\" data-diff-id=\"diff-2\">c</ins></td></tr><tr data-diff-row=\"insert\" data-diff-id=\"diff-2\"><td><ins class=\"diff-addition\" data-diff-id=\"diff-2\">d</ins></td><td><ins class=\"diff-addition\" data-diff-id=\"diff-2\">e</ins></td></tr></tbody></table>"
+   },
+   {
+    "input": [
+     "<table><tr><td colspan=\"2\">a</td></tr><tr><td>b</td><td>c</td></tr></table>",
+     "<table><tr><td colspan=\"2\">a</td></tr><tr><td>b</td><td>z</td></tr></table>"
+    ],
+    "output": "<table><tbody><tr><td colspan=\"2\">a</td></tr><tr><td>b</td><td><del class=\"diff-deletion\" data-diff-id=\"diff-1\">c</del><ins class=\"diff-addition\" data-diff-id=\"diff-1\">z</ins></td></tr></tbody></table>"
    }
   ],
   "strip_diff_markup": [
@@ -186,6 +263,18 @@
      "<p><ins class=\"diff-addition\" data-diff-id=\"d1\">real</ins><del class=\"diff-deletion\" data-diff-id=\"d2\">gone</del></p>"
     ],
     "output": "<p>real</p>"
+   },
+   {
+    "input": [
+     "<table><tbody><tr><td><p>keep</p></td></tr><tr data-diff-row=\"delete\" data-diff-id=\"d1\"><td><p><del class=\"diff-deletion\" data-diff-id=\"d1\">old</del></p></td></tr><tr data-diff-row=\"insert\" data-diff-id=\"d1\"><td><p><ins class=\"diff-addition\" data-diff-id=\"d1\">new</ins></p></td></tr></tbody></table>"
+    ],
+    "output": "<table><tbody><tr><td><p>keep</p></td></tr><tr><td><p>new</p></td></tr></tbody></table>"
+   },
+   {
+    "input": [
+     "<table><tbody><tr data-diff-row=\"delete\" data-diff-id=\"d1\"><td><p><del class=\"diff-deletion\" data-diff-id=\"d1\">old</del></p></td></tr></tbody></table>"
+    ],
+    "output": ""
    }
   ]
  }

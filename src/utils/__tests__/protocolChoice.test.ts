@@ -35,6 +35,11 @@ describe('resolveDocumentProtocol', () => {
     expect(resolveDocumentProtocol('runpod', undefined)).toBe('tools')
   })
 
+  it('puts fireworks on tools: open-weight models that stream tool arguments in fragments', () => {
+    expect(resolveDocumentProtocol('fireworks', undefined)).toBe('tools')
+    expect(resolveDocumentProtocol('fireworks', 'markup')).toBe('markup')
+  })
+
   it('defaults an unknown provider to markup, the shipped path', () => {
     expect(resolveDocumentProtocol('some-new-provider', 'auto')).toBe('markup')
   })

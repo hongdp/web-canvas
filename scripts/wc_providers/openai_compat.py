@@ -1,10 +1,11 @@
-"""OpenAI Chat Completions, and the servers that speak it: ollama / llama.cpp, a RunPod pod, Kimi.
+"""OpenAI Chat Completions, and the servers that speak it: ollama / llama.cpp, a RunPod pod, Kimi, Fireworks.
 
 The request and the stream reader are one implementation; what differs per
 provider is its `Dialect` below — an extra header, the reasoning fields, what
 a replayed assistant message carries, whether `stream_options` is accepted.
 Adding an OpenAI-compatible provider is one `Dialect` row (plus the tables in
-wc_text, which are measured facts about the model, not wire format).
+wc_text, which are measured facts about the model, not wire format). grok has
+no row: it always runs on the Responses API (responses.py).
 
 Problem: adding Kimi (2026-10-11) put four `if provider == "moonshot"` branches
   into the shared builder and reader, beside grok's two and llama.cpp's one.
@@ -31,13 +32,16 @@ logger = logging.getLogger("web_canvas.generation")
 Config = Dict[str, Any]
 Message = Dict[str, Any]
 
+#: A choice's finish_reason for a reply that ended as meant; any other (length, content_filter) is recorded.
+NORMAL_FINISH_REASONS = frozenset({"stop", "tool_calls", "function_call"})
+
 
 def _no_headers(config: Config) -> Dict[str, str]:
     return {}
 
 
 def _reasoning_effort_field(config: Config) -> Dict[str, Any]:
-    """The plain spelling: `reasoning_effort` at the level the client resolved."""
+    """The plain spelling: `reasoning_effort` at the level the request was set to."""
     effort = _reasoning_effort(config)
     return {"reasoning_effort": effort} if effort else {}
 
@@ -47,23 +51,16 @@ def _nothing_replayed(message: Message) -> Dict[str, Any]:
 
 
 def _accepts_stream_options(config: Config) -> bool:
-    """llama.cpp rejects stream_options, and it sits behind `ollama` (and `runpod`,
-    whose dialect says so outright: a pod addressed directly is neither loopback nor
-    keyless). Detected the same way the client detects it (services/llm.ts): the
-    sentinel key, or a loopback base URL."""
-    api_key = config.get("apiKey") or ""
-    base_url = config.get("baseUrl") or ""
-    return not (api_key == "ollama-no-key" or "localhost" in base_url or "127.0.0.1" in base_url)
+    """Whether `stream_options: {include_usage: true}` is sent on this request.
+
+    Modern Ollama and llama.cpp accept it and report prompt/completion/cached token usage;
+    `server_generation.run_job` retries with `includeUsage=False` if a legacy server rejects it.
+    """
+    return config.get("includeUsage") is not False
 
 
 def _never(config: Config) -> bool:
     return False
-
-
-# xAI routes requests with the same conversation id to the same cache shard,
-# which maximizes automatic prompt-cache hits across turns.
-def _grok_headers(config: Config) -> Dict[str, str]:
-    return {"x-grok-conv-id": str(config["conversationId"])} if config.get("conversationId") else {}
 
 
 def _moonshot_fields(config: Config) -> Dict[str, Any]:
@@ -86,11 +83,44 @@ def _moonshot_replay(message: Message) -> Dict[str, Any]:
     return {"reasoning_content": reasoning} if reasoning else {}
 
 
+# Fireworks routes requests with the same affinity key to the same replica, where the
+# previous request's prefix is cached (an on-demand deployment may run several).
+def _fireworks_headers(config: Config) -> Dict[str, str]:
+    return {"x-session-affinity": str(config["conversationId"])} if config.get("conversationId") else {}
+
+
+def _local_fields(provider: str) -> Callable[[Config], Dict[str, Any]]:
+    """Resolve `reasoning_effort` against the model (wc_text.reasoning_effort):
+    local models with a known effort table (e.g. muse-glimmer) get this app's
+    `low` default instead of their template's `xhigh`, while other local models
+    send no parameter at all."""
+    def _fields(config: Config) -> Dict[str, Any]:
+        effort = resolve_reasoning_effort(provider, config.get("model") or "", config.get("reasoningEffort"))
+        return {"reasoning_effort": effort} if effort else {}
+    return _fields
+
+
+def _fireworks_fields(config: Config) -> Dict[str, Any]:
+    """`reasoning_effort` resolved here (wc_text.reasoning_effort), so a model never chosen for
+    gets this app's low rather than the model's own default."""
+    effort = resolve_reasoning_effort("fireworks", config.get("model") or "", config.get("reasoningEffort"))
+    return {"reasoning_effort": effort} if effort else {}
+
+
+def _reasoning_replay(message: Message) -> Dict[str, Any]:
+    """The step's reasoning back on its assistant message as `reasoning_content`: open-weight
+    thinking models (Fireworks, local llama.cpp / Ollama) keep their plan and preserve their
+    intra-turn KV cache prefix across a tool loop from it, as Kimi's own API does. Non-thinking
+    models emit no reasoning, so nothing is added for them."""
+    reasoning = _reasoning_content(message)
+    return {"reasoning_content": reasoning} if reasoning else {}
+
+
 @dataclass(frozen=True)
 class Dialect:
     """How one OpenAI-compatible provider departs from the plain API."""
 
-    #: The name in error messages ("xAI API error (503): …").
+    #: The name in error messages ("Moonshot API error (503): …").
     label: str
     #: Request headers beyond Content-Type and the bearer key.
     headers: Callable[[Config], Dict[str, str]] = _no_headers
@@ -98,7 +128,7 @@ class Dialect:
     request_fields: Callable[[Config], Dict[str, Any]] = _reasoning_effort_field
     #: Fields a replayed assistant message carries beyond content and tool_calls.
     replay_fields: Callable[[Message], Dict[str, Any]] = _nothing_replayed
-    #: Whether the server takes `stream_options: {include_usage}` (llama.cpp does not).
+    #: Whether the server takes `stream_options: {include_usage}` (retried without on 400/422).
     stream_options: Callable[[Config], bool] = _accepts_stream_options
     #: A step's streamed reasoning is kept as one thinking block, for `replay_fields` to send back.
     keeps_reasoning: bool = False
@@ -106,10 +136,10 @@ class Dialect:
 
 DIALECTS: Dict[str, Dialect] = {
     "openai": Dialect(label="OpenAI"),
-    "ollama": Dialect(label="Ollama"),
-    "runpod": Dialect(label="RunPod", stream_options=_never),
-    "grok": Dialect(label="xAI", headers=_grok_headers),
+    "ollama": Dialect(label="Ollama", request_fields=_local_fields("ollama"), replay_fields=_reasoning_replay, keeps_reasoning=True),
+    "runpod": Dialect(label="RunPod", request_fields=_local_fields("runpod"), replay_fields=_reasoning_replay, keeps_reasoning=True, stream_options=_never),
     "moonshot": Dialect(label="Moonshot", request_fields=_moonshot_fields, replay_fields=_moonshot_replay, keeps_reasoning=True),
+    "fireworks": Dialect(label="Fireworks", headers=_fireworks_headers, request_fields=_fireworks_fields, replay_fields=_reasoning_replay, keeps_reasoning=True),
 }
 PLAIN = Dialect(label="OpenAI")
 
@@ -199,12 +229,12 @@ def build_openai_request(
         body["max_tokens"] = config["maxOutputTokens"]
     body.update(dialect.request_fields(config))
 
-    # Tools come from the client already in OpenAI shape — the internal
+    # Tools arrive already in OpenAI shape — the internal
     # representation, since most providers speak it natively.
     if config.get("tools"):
         body["tools"] = config["tools"]
         # The agentic run's last step: tools stay (earlier calls reference
-        # them) but no new call is allowed. Mirrors streamOpenAI.
+        # them) but no new call is allowed.
         if config.get("toolChoice") == "none":
             body["tool_choice"] = "none"
 
@@ -271,6 +301,11 @@ async def _stream_openai(
                         fn.get("name"),
                         fn.get("arguments") or "",
                     )
+                # Recorded, not acted on: why a reply ended when it was not a normal end (length,
+                # content_filter), for the log and the step journal (GenerationJob.note_stop_reason).
+                finish_reason = choices[0].get("finish_reason")
+                if finish_reason and finish_reason not in NORMAL_FINISH_REASONS:
+                    job.note_stop_reason(str(finish_reason))
             if parsed.get("usage"):
                 u = parsed["usage"]
                 usage = {

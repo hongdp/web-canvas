@@ -33,7 +33,9 @@ interface ModelReasoningSupport {
  * cannot disable reasoning; grok-4.5 has no xhigh; grok-3-mini is low/high),
  * and OpenAI's reasoning_effort on the o-series and gpt-5 families.
  * Anthropic and Gemini express effort as a token BUDGET rather than a word,
- * so their levels map to numbers in the request builders below.
+ * so their levels map to numbers in the server's request builders
+ * (scripts/wc_text/reasoning_effort.py, which resolves the level and shapes
+ * each provider's fields; the tab only offers the levels).
  *
  * Probed against api.x.ai on 2026-10-05, one tiny request per level:
  * grok-4.7 and grok-4.3 accept every level, so they get grok-4.6's set.
@@ -60,7 +62,7 @@ const SUPPORT_TABLE: Record<string, ModelReasoningSupport[]> = {
     { match: /^o[1-9]/i, levels: ['default', 'low', 'medium', 'high'] }
   ],
   // Probed against api.anthropic.com on 2026-10-10, one tiny request per
-  // model and shape (anthropicThinking below says what each family is sent):
+  // model and shape (the server's anthropic_thinking says what each family is sent):
   // Opus 4.7 and later take adaptive thinking with an effort up to xhigh;
   // 4.6 takes it without xhigh; 4.5 and earlier take a token budget only.
   anthropic: [
@@ -74,15 +76,31 @@ const SUPPORT_TABLE: Record<string, ModelReasoningSupport[]> = {
     { match: /gemini-(?:[3-9]|\d\d)|gemini-(?:flash|flash-lite|pro)-latest/i, levels: ['default', 'low', 'medium', 'high'] },
     { match: /gemini-2\.5/i, levels: ['default', 'minimal', 'low', 'medium', 'high'] }
   ],
-  ollama: [],
-  // llama.cpp takes --reasoning as a server flag, not a per-request field.
-  runpod: [],
+  // Local llama.cpp / Ollama models whose chat template accepts per-request
+  // `reasoning_effort`. Probed 2026-12-20 on muse-glimmer-1.5-30b: accepts
+  // low/medium/high/xhigh (template rejects minimal/none) and defaults to
+  // xhigh; low keeps edits responsive.
+  ollama: [
+    { match: /muse-glimmer/i, levels: ['default', 'low', 'medium', 'high', 'xhigh'] }
+  ],
+  // Remote llama.cpp on a rented GPU shares the same per-model table.
+  runpod: [
+    { match: /muse-glimmer/i, levels: ['default', 'low', 'medium', 'high', 'xhigh'] }
+  ],
   // Kimi (platform.kimi.ai, 2026-10-11): kimi-k3 always reasons and takes
   // reasoning_effort low / high / max (its own default is max — minutes of
-  // thinking on a chapter edit); xhigh is sent as max (moonshotThinking).
+  // thinking on a chapter edit); xhigh is sent as max (the server's moonshot_thinking).
   // kimi-k2.6 and k2.7-code take no effort: thinking is on or off.
   moonshot: [
     { match: /kimi-k3/i, levels: ['default', 'low', 'high', 'xhigh'] }
+  ],
+  // Fireworks (2026-12-01): `reasoning_effort` low / medium / high / xhigh,
+  // one tiny request per level on eight catalog models (GLM, Kimi, DeepSeek,
+  // Qwen, MiniMax, Nemotron, Hunyuan, Inkling) — accepted by every one, the
+  // reasoning length moving with it on most. An own deployment runs the same
+  // serving stack. 'none' is not offered: thinking-only models refuse it.
+  fireworks: [
+    { match: /./, levels: ['default', 'low', 'medium', 'high', 'xhigh'] }
   ]
 }
 
@@ -110,98 +128,3 @@ export function supportsReasoningEffort(provider: string, model: string): boolea
  * deeper pass can pick it, and 'default' (send nothing) remains available.
  */
 export const DEFAULT_REASONING_EFFORT: ReasoningEffort = 'low'
-
-/**
- * The effort actually worth sending. Note the two distinct "nothing chosen"
- * cases: `undefined` means the user never touched the setting and gets this
- * app's default, while an explicit 'default' means "let the provider decide"
- * and sends no parameter at all. Anything the model does not accept collapses
- * to null.
- */
-export function resolveReasoningEffort(
-  provider: string,
-  model: string,
-  effort: ReasoningEffort | undefined
-): Exclude<ReasoningEffort, 'default'> | null {
-  const chosen = effort ?? DEFAULT_REASONING_EFFORT
-  if (chosen === 'default') return null
-  const effort_ = chosen
-  return supportedReasoningEfforts(provider, model).includes(effort_)
-    ? (effort_ as Exclude<ReasoningEffort, 'default'>)
-    : null
-}
-
-/**
- * Thinking budgets for the providers that take a number instead of a word.
- * Anthropic requires budget < max_tokens; Gemini treats 0 as off and -1 as
- * dynamic. These are deliberately modest — the point of the setting is to stop
- * a model from thinking for three minutes.
- */
-const THINKING_BUDGET_TOKENS: Record<Exclude<ReasoningEffort, 'default'>, number> = {
-  minimal: 512,
-  low: 1024,
-  medium: 4096,
-  high: 16384,
-  xhigh: 32768
-}
-
-export function reasoningBudgetTokens(effort: Exclude<ReasoningEffort, 'default'>): number {
-  return THINKING_BUDGET_TOKENS[effort]
-}
-
-/**
- * How a Claude model is asked to think at a resolved level (the request
- * fields, merged into the body by server_generation.build_anthropic_request).
- *
- * Measured 2026-10-10: Opus 4.7+ and every 5.x model refuse
- * `thinking: {type: "enabled", budget_tokens}` ("Use thinking.type.adaptive
- * and output_config.effort"); 4.6 takes either; 4.5 and earlier refuse
- * adaptive thinking and the effort field. Several 5.x models also refuse
- * `{type: "disabled"}`, so "no thinking" is sent as no thinking field at all.
- * `display: "summarized"` is accepted by every family (measured) and makes
- * 5.x stream its thinking, which it otherwise omits.
- * A budget must leave room for the answer: at most half of max_tokens, and
- * at least the API's 1024.
- */
-export function anthropicThinking(model: string, effort: Exclude<ReasoningEffort, 'default'> | null, maxTokens: number): Record<string, unknown> {
-  if (!effort) return {}
-  if (/claude-(?:opus|sonnet|haiku|fable)-[5-9]|claude-(?:opus|sonnet)-4-[6-9]/i.test(model || '')) {
-    const level = effort === 'minimal' ? 'low' : effort
-    // Summarized: 5.x omits the thinking text by default, and the chat shows it live.
-    return { thinking: { type: 'adaptive', display: 'summarized' }, output_config: { effort: level } }
-  }
-  const budget = Math.min(THINKING_BUDGET_TOKENS[effort], Math.floor(maxTokens / 2))
-  return budget >= 1024 ? { thinking: { type: 'enabled', budget_tokens: budget } } : {}
-}
-
-/**
- * Kimi's reasoning fields at a resolved level, merged into the Chat Completions
- * body (server_generation.build_openai_request). Per platform.kimi.ai:
- * kimi-k3 takes `reasoning_effort` low / high / max and no `thinking` field;
- * kimi-k2.6 thinks by default and forgets its reasoning between turns unless
- * `thinking.keep` is "all" — and the tool-calling loop needs it replayed, so
- * it is always kept; kimi-k2.7-code is fixed to enabled / all and takes
- * nothing. Every Kimi returns its reasoning as `reasoning_content`, which the
- * next step's assistant message sends back.
- */
-export function moonshotThinking(model: string, effort: Exclude<ReasoningEffort, 'default'> | null): Record<string, unknown> {
-  const name = model || ''
-  if (/kimi-k3/i.test(name)) return effort ? { reasoning_effort: effort === 'xhigh' ? 'max' : effort } : {}
-  if (/kimi-k2\.6/i.test(name)) return { thinking: { type: 'enabled', keep: 'all' } }
-  return {}
-}
-
-/**
- * Gemini's thinkingConfig at a resolved level (server_generation.build_gemini_request).
- * Gemini 3.x and the -latest aliases take a level; 2.5 a token budget. A
- * thinking model always gets includeThoughts, so its thinking streams to the
- * chat as reasoning (never as document text). Null for a model that does not think.
- */
-export function geminiThinking(model: string, effort: Exclude<ReasoningEffort, 'default'> | null): Record<string, unknown> | null {
-  const levels = supportedReasoningEfforts('gemini', model)
-  if (levels.length <= 1) return null
-  if (!effort) return { includeThoughts: true }
-  return /gemini-2\.5/i.test(model || '')
-    ? { thinkingBudget: THINKING_BUDGET_TOKENS[effort], includeThoughts: true }
-    : { thinkingLevel: effort, includeThoughts: true }
-}

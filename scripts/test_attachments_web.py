@@ -1,8 +1,10 @@
 """Attachments and web access (docs/features/attachments_and_web.md):
 storage and endpoints, the tools over an attached long text (section reads, grep,
 analyze, the per-turn cap), the web tools on a fake browser, the pure parts
-of server_web, and a server run that reads an attachment."""
+behind server_web (server_web_pages, server_images), and a server run that
+reads an attachment."""
 import asyncio
+import base64
 import json
 from typing import Any, Dict, List
 
@@ -10,6 +12,7 @@ import pytest
 
 import server_attachments
 import server_generation
+import server_images
 import server_runs
 import server_web
 from test_agent import FakeBook, run_tool
@@ -127,7 +130,7 @@ def test_a_whole_attachment_is_never_read_in_one_go_and_the_turn_is_capped():
 def test_grep_searches_an_attachment_only_when_named():
     fake = book_with_long_text()
     named = run_tool(grep_tool, {"pattern": "林舟", "chapters": ["A1"], "max_results": 3}, fake.ctx)
-    assert "40 match(es) in 1 chapter(s) in 1 chapter(s); showing the first 3:" in named["content"]
+    assert "40 match(es) in 1 of the 1 chapter(s) searched; showing the first 3:" in named["content"]
     assert 'A1 "雾港旧事.txt" ¶8: ' in named["content"]
     assert named["trace"].startswith("🔎 grep /林舟/ in A1 → 40 matches")
     whole_book = run_tool(grep_tool, {"pattern": "林舟"}, fake.ctx)
@@ -229,12 +232,381 @@ def test_a_web_failure_reaches_the_model_as_a_reason():
     assert not out["ok"] and "bot check" in out["content"] and out.get("retryable") is False
 
 
-# ── server_web pure parts ─────────────────────────────────────────────────────
+# ── server_web and its pure parts (server_web_pages, server_images) ───────────
 
 @pytest.mark.parametrize("ip,blocked", [("127.0.0.1", True), ("192.168.1.20", True), ("10.1.2.3", True), ("169.254.169.254", True),
                                         ("::1", True), ("0.0.0.0", True), ("8.8.8.8", False), ("2606:4700::1111", False)])
 def test_private_and_local_addresses_are_blocked(ip, blocked):
     assert server_web.is_blocked_address(ip) is blocked
+
+
+def _resolves_to(monkeypatch, table):
+    monkeypatch.setattr(server_web.socket, "getaddrinfo", lambda host, port: [(0, 0, 0, "", (table[host], 0))])
+    monkeypatch.setattr(server_web, "WEB_LAN_LINK_USERS", frozenset({"owner", "u"}))
+
+
+def test_a_lan_host_opens_only_from_a_link_the_user_wrote(monkeypatch):
+    _resolves_to(monkeypatch, {"nas.example": "192.168.1.20", "me.example": "127.0.0.1", "meta.example": "169.254.169.254"})
+    lan = server_web.user_lan_hosts("owner", ["http://nas.example:8080/pages/1", "http://me.example/x", "http://meta.example/latest"])
+    assert ("nas.example", 8080) in lan and ("me.example", 80) in lan
+    browser = server_web._Browser()
+    assert asyncio.run(browser.host_blocked("nas.example", 8080)) is True              # no link of the user's
+    assert asyncio.run(browser.host_blocked("nas.example", 8080, lan=lan)) is False
+    assert asyncio.run(browser.host_blocked("nas.example", 9000, lan=lan)) is True     # another port of that host
+    assert asyncio.run(browser.host_blocked("me.example", 80, lan=lan)) is True        # loopback: never
+    assert asyncio.run(browser.host_blocked("meta.example", 80, lan=lan)) is True      # link-local: never
+    assert asyncio.run(browser.host_blocked("nas.example", 8080)) is True              # the LAN answer is not cached as open
+
+
+def test_a_lan_link_opens_only_for_an_account_named_in_the_setting(monkeypatch):
+    _resolves_to(monkeypatch, {"nas.example": "192.168.1.20"})
+    monkeypatch.setattr(server_web, "_browser", server_web._Browser())
+    monkeypatch.setattr(server_web, "WEB_LAN_LINK_USERS", frozenset({"owner"}))
+    links = ["http://nas.example:8080/b"]
+    assert server_web.user_lan_hosts("someone", links) == frozenset()   # registration is open: not every account
+    with pytest.raises(server_web.WebError, match="not on the public internet"):
+        asyncio.run(server_web._check_url("http://nas.example:8080/a", server_web.user_lan_hosts("someone", links)))
+    assert asyncio.run(server_web._check_url("http://nas.example:8080/a", server_web.user_lan_hosts("owner", links))) == "http://nas.example:8080/a"
+
+
+def test_lan_credentials_are_parsed_per_host_and_port(monkeypatch):
+    warned = []
+    monkeypatch.setattr(server_web.logger, "warning", lambda msg, *a: warned.append(msg))
+    creds = server_web._parse_lan_credentials("reader:p@ss:w0rd@nas.example:8080, nas.example, viewer:pw@[fd00::10]:9000")
+    assert creds[("nas.example", 8080)] == "Basic " + base64.b64encode(b"reader:p@ss:w0rd").decode()
+    assert creds[("fd00::10", 9000)] == "Basic " + base64.b64encode(b"viewer:pw").decode()
+    assert len(creds) == 2 and len(warned) == 1 and "nas.example" not in warned[0]   # nothing secret logged
+
+
+def test_a_lan_image_is_fetched_with_that_hosts_credentials_only(monkeypatch):
+    _resolves_to(monkeypatch, {"nas.example": "192.168.1.20", "cdn.example": "93.184.216.40"})
+    monkeypatch.setattr(server_web, "_browser", server_web._Browser())
+    monkeypatch.setattr(server_web, "local_networks", lambda: [])
+    monkeypatch.setattr(server_web, "WEB_LAN_CREDENTIALS", {("nas.example", 8080): "Basic cmVhZGVyOnB3"})
+    sent = []
+
+    class Resp:
+        status = 200
+        headers = {"content-type": "image/png"}
+
+        async def body(self):
+            return b"\x89PNG...."
+
+    class Request:
+        async def get(self, url, headers, max_redirects, timeout):
+            sent.append((url, dict(headers)))
+            return Resp()
+
+    class Context:
+        request = Request()
+    lan = server_web.user_lan_hosts("owner", ["http://nas.example:8080/pages/1"])
+    asyncio.run(server_web._fetch_image(Context(), "http://nas.example:8080/media/1.png", "http://nas.example:8080/pages/1", lan))
+    asyncio.run(server_web._fetch_image(Context(), "https://cdn.example/1.png", "http://nas.example:8080/pages/1", lan))
+    assert sent[0][1]["Authorization"] == "Basic cmVhZGVyOnB3" and "Authorization" not in sent[1][1]
+    with pytest.raises(server_web.WebError):   # the same host without the user's link
+        asyncio.run(server_web._fetch_image(Context(), "http://nas.example:8080/media/1.png", "x"))
+
+
+def test_web_images_and_view_images_answer_for_each_image_on_its_own(monkeypatch):
+    """One entry per image asked for: its data URL, or the reason it has none — a refused address, an
+    HTTP status, a network failure — and the browser context is closed either way."""
+    Image = pytest.importorskip("PIL.Image")
+    import io
+    buf = io.BytesIO()
+    Image.new("RGB", (30, 20), (200, 30, 30)).save(buf, "PNG")
+    bodies = {"https://cdn.example/1.png": (200, buf.getvalue()), "https://cdn.example/2.png": (404, b"gone")}
+    contexts = []
+
+    class Resp:
+        headers = {"content-type": "image/png"}
+
+        def __init__(self, status, data):
+            self.status, self._data = status, data
+
+        async def body(self):
+            return self._data
+
+    class Requests:
+        async def get(self, url, headers, max_redirects, timeout):
+            if url not in bodies:
+                raise RuntimeError("connection reset\nand a second line")
+            return Resp(*bodies[url])
+
+    class Context:
+        request = Requests()
+
+        async def close(self):
+            contexts.append("closed")
+
+    class Chromium:
+        async def new_context(self, **kwargs):
+            contexts.append(kwargs)
+            return Context()
+
+    class Browser:
+        user_agent = "Chromium/1"
+
+        async def get(self):
+            return Chromium()
+
+        async def host_blocked(self, host, port=None, lan=frozenset()):
+            return host == "router.example"
+
+        async def page_html(self, url, lan=frozenset(), frames=True):
+            return url, "<html><body>" + "".join(
+                f"<p>The garden gate was open when the rain started.</p><img src='https://cdn.example/{n}.png' alt='picture {n}' width='800'>"
+                for n in (1, 2, 3)) + "</body></html>"
+
+    monkeypatch.setattr(server_web, "_browser", Browser())
+    monkeypatch.setattr(server_web, "_page_cache", server_web.OrderedDict())
+    monkeypatch.setattr(server_web, "available", lambda: True)
+    fetched = asyncio.run(server_web.web_images("alice", "https://site.example.com/post", [1, 2, 3, 9]))
+    assert list(fetched[0]) == ["n", "alt", "dataUrl", "bytes"]
+    assert (fetched[0]["n"], fetched[0]["alt"]) == (1, "picture 1") and fetched[0]["dataUrl"].startswith("data:image/jpeg;base64,")
+    assert fetched[0]["bytes"] == len(base64.b64decode(fetched[0]["dataUrl"].split(",", 1)[1]))
+    assert fetched[1:] == [{"n": 2, "error": "the image could not be fetched (HTTP 404)"},
+                           {"n": 3, "error": "the image could not be fetched (connection reset)"},
+                           {"n": 9, "error": "the page has no image 9 (it has 3)"}]
+    viewed = asyncio.run(server_web.view_images("alice", ["https://cdn.example/1.png", "https://router.example/x.png",
+                                                          "https://cdn.example/3.png", fetched[0]["dataUrl"], "data:image/png;base64,AAAA"]))
+    assert [list(v) for v in viewed[:1] + viewed[3:4]] == [["dataUrl", "bytes"]] * 2
+    assert viewed[1] == {"error": "the image's address is not on the public internet"}
+    assert viewed[2] == {"error": "the image could not be fetched (connection reset)"}
+    assert viewed[4] == {"error": "the image could not be read (not a JPEG, PNG, GIF or WebP image)"}
+    options = {"user_agent": "Chromium/1", "locale": "en-US", "accept_downloads": False}
+    assert contexts == [options, "closed", options, "closed"]
+
+
+def test_fetch_image_enforces_32mb_cap_checks_content_length_and_disposes(monkeypatch):
+    assert server_web.MAX_IMAGE_BYTES == 32 * 1024 * 1024
+    _resolves_to(monkeypatch, {"cdn.example": "93.184.216.40"})
+    monkeypatch.setattr(server_web, "_browser", server_web._Browser())
+    monkeypatch.setattr(server_web, "local_networks", lambda: [])
+    disposed = []
+    bodies_read = []
+
+    class Resp:
+        def __init__(self, status, headers, data):
+            self.status, self.headers, self._data = status, headers, data
+
+        async def body(self):
+            bodies_read.append(self.status)
+            return self._data
+
+        async def dispose(self):
+            disposed.append(self.status)
+
+    queue = [
+        Resp(302, {"location": "/final.png"}, b""),
+        Resp(200, {"content-type": "image/png", "content-length": f" {server_web.MAX_IMAGE_BYTES + 1} "}, b"\x89PNG"),
+        Resp(200, {"content-type": "image/png"}, b"\x89PNG" + b"x" * 100),
+    ]
+
+    class Requests:
+        async def get(self, url, headers, max_redirects, timeout):
+            return queue.pop(0)
+
+    class Context:
+        request = Requests()
+
+    with pytest.raises(server_web.WebError, match="larger than 32 MB"):
+        asyncio.run(server_web._fetch_image(Context(), "https://cdn.example/start.png", "https://cdn.example/"))
+    assert bodies_read == [] and disposed == [302, 200]
+
+    data, ctype = asyncio.run(server_web._fetch_image(Context(), "https://cdn.example/ok.png", "https://cdn.example/"))
+    assert ctype == "image/png" and data.startswith(b"\x89PNG")
+    assert disposed == [302, 200, 200]
+
+    monkeypatch.setattr(server_web, "MAX_IMAGE_BYTES", 2 * 1024 * 1024)
+    queue.append(Resp(200, {"content-type": "image/gif"}, b"GIF89a" + b"x" * (2 * 1024 * 1024)))
+    with pytest.raises(server_web.WebError, match="larger than 2 MB"):
+        asyncio.run(server_web._fetch_image(Context(), "https://cdn.example/over.gif", "https://cdn.example/"))
+    assert disposed == [302, 200, 200, 200]
+
+
+def _fake_browser(monkeypatch, requests):
+    """A _Browser whose page, once navigated, makes `requests` ((url, is_main_navigation) after the page's own);
+    returns it and what the guard did with each request: ("sent", authorization) or ("blocked", None)."""
+    monkeypatch.setattr(server_web, "local_networks", lambda: [])
+    monkeypatch.setattr(server_web, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(server_web, "HOST_INTERVAL_SECONDS", 0)
+
+    async def page_content(page):   # the real one imports playwright, which CI does not install
+        return await page.content()
+    monkeypatch.setattr(server_web, "_stable_content", page_content)
+    outcome: Dict[str, Any] = {}
+    guard: List[Any] = []
+
+    class Route:
+        def __init__(self, url, navigation):
+            main = type("Frame", (), {"parent_frame": None})()
+            self.request = type("Req", (), {"url": url, "resource_type": "document", "headers": {"accept": "*/*"}, "frame": main,
+                                            "is_navigation_request": lambda self, n=navigation: n})()
+
+        async def continue_(self, headers=None):
+            outcome[self.request.url] = ("sent", (headers or {}).get("authorization"))
+
+        async def abort(self, reason):
+            outcome[self.request.url] = ("blocked", None)
+
+    class Page:
+        url = ""
+
+        async def goto(self, url, wait_until, timeout):
+            Page.url = url
+            for u, navigation in [(url, True)] + requests:
+                await guard[0](Route(u, navigation))
+
+        async def content(self):
+            return "<html><body><p>text</p></body></html>"
+
+    class Context:
+        async def route(self, pattern, fn):
+            guard.append(fn)
+
+        async def new_page(self):
+            return Page()
+
+        async def close(self):
+            pass
+
+    class Browser:
+        async def new_context(self, **kwargs):
+            return Context()
+    browser = server_web._Browser()
+
+    async def get():
+        return Browser()
+    monkeypatch.setattr(browser, "get", get)
+    return browser, outcome
+
+
+def test_the_browser_sends_lan_credentials_to_that_host_only_and_blocks_other_lan_hosts(monkeypatch):
+    _resolves_to(monkeypatch, {"nas.example": "192.168.1.20", "router.example": "192.168.1.1", "cdn.example": "93.184.216.40"})
+    monkeypatch.setattr(server_web, "WEB_LAN_CREDENTIALS", {("nas.example", 8080): "Basic cmVhZGVyOnB3"})
+    browser, outcome = _fake_browser(monkeypatch, [("https://cdn.example/a.css", False), ("http://router.example/admin", False)])
+    lan = server_web.user_lan_hosts("owner", ["http://nas.example:8080/pages/1"])
+    asyncio.run(browser.page_html("http://nas.example:8080/pages/1", lan))
+    assert outcome == {"http://nas.example:8080/pages/1": ("sent", "Basic cmVhZGVyOnB3"),
+                       "https://cdn.example/a.css": ("sent", None),
+                       "http://router.example/admin": ("blocked", None)}
+
+
+def test_a_public_page_read_in_the_same_turn_gets_no_lan_access(monkeypatch):
+    """The turn's LAN host opens for its own page only: a public page's <img> or form to it is blocked, without credentials."""
+    _resolves_to(monkeypatch, {"nas.example": "192.168.1.20", "site.example.com": "93.184.216.41"})
+    monkeypatch.setattr(server_web, "WEB_LAN_CREDENTIALS", {("nas.example", 8080): "Basic cmVhZGVyOnB3"})
+    browser, outcome = _fake_browser(monkeypatch, [("http://nas.example:8080/delete?id=1", False)])
+    monkeypatch.setattr(server_web, "_browser", browser)
+    monkeypatch.setattr(server_web, "_page_cache", server_web.OrderedDict())
+    lan = server_web.user_lan_hosts("owner", ["http://nas.example:8080/pages/1", "https://site.example.com/post"])
+    asyncio.run(server_web.web_read("owner", "https://site.example.com/post", lan))
+    assert outcome["http://nas.example:8080/delete?id=1"] == ("blocked", None)
+
+
+def test_a_lan_page_that_navigates_away_hands_no_lan_access_to_the_next_page(monkeypatch):
+    _resolves_to(monkeypatch, {"nas.example": "192.168.1.20", "site.example.com": "93.184.216.41"})
+    monkeypatch.setattr(server_web, "WEB_LAN_CREDENTIALS", {("nas.example", 8080): "Basic cmVhZGVyOnB3"})
+    browser, outcome = _fake_browser(monkeypatch, [("https://site.example.com/landing", True), ("http://nas.example:8080/media/1", False)])
+    lan = server_web.user_lan_hosts("owner", ["http://nas.example:8080/pages/1"])
+    asyncio.run(browser.page_html("http://nas.example:8080/pages/1", lan))
+    assert outcome["https://site.example.com/landing"] == ("sent", None)
+    assert outcome["http://nas.example:8080/media/1"] == ("blocked", None)
+
+
+_SHELL = "<html><head><title>A post</title></head><body><p>Back to the list</p><iframe src='/frames/1/post.html'></iframe></body></html>"
+_POST = ("<html><body><p>The garden gate was open when the rain started.</p>"
+         + "".join(f"<img src='img/{n}.jpg' width='800' height='600'>" for n in range(1, 6)) + "</body></html>")
+
+
+def test_a_page_whose_post_is_in_a_same_origin_frame_is_read_from_that_frame():
+    url, html = server_web.content_frame("http://nas.example:8080/pages/1", _SHELL,
+                                         [("http://nas.example:8080/frames/1/post.html", _POST)])
+    title, paragraphs, images = server_web.readable_paragraphs(html, url)
+    assert url == "http://nas.example:8080/frames/1/post.html"
+    assert title == "A post"   # the frame has no title of its own
+    assert "The garden gate was open when the rain started." in paragraphs
+    assert [i["url"] for i in images] == [f"http://nas.example:8080/frames/1/img/{n}.jpg" for n in range(1, 6)]
+
+
+def test_a_page_with_its_own_content_or_a_foreign_frame_is_read_as_itself():
+    long_page = "<html><body>" + "<p>The garden gate was open when the rain started.</p>" * 10 + "</body></html>"
+    assert server_web.content_frame("https://site.example.com/a", long_page,
+                                    [("https://site.example.com/f", _POST)]) == ("https://site.example.com/a", long_page)
+    assert server_web.content_frame("https://site.example.com/a", _SHELL, []) == ("https://site.example.com/a", _SHELL)
+    empty = "<html><body><p>ad</p></body></html>"
+    assert server_web.content_frame("https://site.example.com/a", _SHELL,
+                                    [("https://site.example.com/f", empty)]) == ("https://site.example.com/a", _SHELL)
+
+
+def test_only_the_pages_own_origin_frames_directly_inside_it_are_offered():
+    def frame(url, parent):
+        return type("Frame", (), {"url": url, "parent_frame": parent, "content": lambda self, u=url: _async(u)})()
+
+    async def _async(value):
+        return value
+    main = frame("http://nas.example:8080/pages/1", None)
+    own = frame("http://nas.example:8080/frames/1/post.html", main)
+    page = type("Page", (), {"url": main.url, "frames": [main, own,
+                                                          frame("http://nas.example:9090/x", main),
+                                                          frame("https://nas.example:8080/x", main),
+                                                          frame("http://cdn.example/x", main),
+                                                          frame("http://nas.example:8080/inner", own)]})()
+    assert asyncio.run(server_web._same_origin_frames(page)) == [(own.url, own.url)]
+
+
+def test_a_search_page_is_never_read_from_a_frame(monkeypatch):
+    _resolves_to(monkeypatch, {"site.example.com": "93.184.216.41"})
+    browser, _ = _fake_browser(monkeypatch, [])
+
+    async def frames(page):
+        return [("https://site.example.com/frames/1/post.html", _POST)]
+    monkeypatch.setattr(server_web, "_same_origin_frames", frames)
+    assert asyncio.run(browser.page_html("https://site.example.com/a"))[0] == "https://site.example.com/frames/1/post.html"
+    assert asyncio.run(browser.page_html("https://site.example.com/a", frames=False))[0] == "https://site.example.com/a"
+
+
+def test_a_navigation_while_the_frames_are_read_does_not_relabel_the_snapshot(monkeypatch):
+    """The final URL is the one the HTML snapshot was taken at, not where the page went while its frames were read."""
+    _resolves_to(monkeypatch, {"site.example.com": "93.184.216.41"})
+    browser, _ = _fake_browser(monkeypatch, [])
+    offered: List[Any] = []
+
+    async def frames(page):   # the main frame commits a navigation while a frame's content is awaited
+        await asyncio.sleep(0)
+        type(page).url = "https://site.example.com/after-redirect"
+        return list(offered)
+    monkeypatch.setattr(server_web, "_same_origin_frames", frames)
+    assert asyncio.run(browser.page_html("https://site.example.com/a")) == \
+        ("https://site.example.com/a", "<html><body><p>text</p></body></html>")
+    offered.append(("https://site.example.com/f", "<html><body><p>ad</p></body></html>"))   # a frame too thin to be read
+    assert asyncio.run(browser.page_html("https://site.example.com/a"))[0] == "https://site.example.com/a"
+
+
+def test_lan_links_are_off_behind_a_proxy(monkeypatch):
+    """The proxy resolves the name itself: the local check would not bind where the credentials go."""
+    monkeypatch.setattr(server_web, "WEB_LAN_LINK_USERS", frozenset({"owner"}))
+    monkeypatch.setattr(server_web, "WEB_PROXY", "socks5://127.0.0.1:9050")
+    assert server_web.user_lan_hosts("owner", ["http://nas.example:8080/pages/1"]) == frozenset()
+
+
+def test_the_runs_web_port_opens_lan_hosts_from_the_users_links_only(monkeypatch):
+    import server_runs
+    seen = []
+
+    async def fake_read(username, url, lan=frozenset()):
+        seen.append(lan)
+        return {"url": url}
+    monkeypatch.setattr(server_web, "web_read", fake_read)
+    monkeypatch.setattr(server_web, "WEB_LAN_LINK_USERS", frozenset({"u"}))
+    urls = ["http://nas.example:8080/pages/1"]
+    port = server_runs._WebPort("u", lambda: urls)
+    asyncio.run(port.read("http://nas.example:8080/pages/1"))
+    urls.append("https://site.example.com/a")   # a steered message's link counts from then on
+    asyncio.run(port.read("https://site.example.com/a"))
+    assert seen == [frozenset({("nas.example", 8080)}), frozenset({("nas.example", 8080), ("site.example.com", 443)})]
+    asyncio.run(server_runs._WebPort("other", lambda: urls).read("http://nas.example:8080/pages/1"))
+    assert seen[-1] == frozenset()
 
 
 def test_the_user_agent_is_chromiums_own_without_headless():
@@ -285,7 +657,7 @@ def test_shrink_image_reads_only_the_four_web_formats_by_their_header():
     for fmt in ("JPEG", "PNG", "GIF", "WEBP"):
         buf = io.BytesIO()
         Image.new("RGB", (40, 30), (0, 128, 255)).save(buf, fmt)
-        assert server_web.image_format(buf.getvalue()) == fmt
+        assert server_images.image_format(buf.getvalue()) == fmt
         small, mime = server_web.shrink_image(buf.getvalue(), "application/octet-stream")
         assert mime == "image/jpeg" and small[:3] == b"\xff\xd8\xff"
     buf = io.BytesIO()
@@ -293,7 +665,7 @@ def test_shrink_image_reads_only_the_four_web_formats_by_their_header():
     # A streaming manifest, a playlist, an SVG, a BMP: refused whatever the Content-Type says.
     for body in (b'<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period><BaseURL>http://192.0.2.1/</BaseURL></Period></MPD>',
                  b"#EXTM3U\n#EXTINF:1,\nhttp://192.0.2.1/x.ts\n", b'<svg xmlns="http://www.w3.org/2000/svg"/>', buf.getvalue()):
-        assert server_web.image_format(body) is None
+        assert server_images.image_format(body) is None
         with pytest.raises(server_web.WebError, match="not a JPEG"):
             server_web.shrink_image(body, "image/png")
 
@@ -308,6 +680,293 @@ def test_shrink_image_refuses_a_header_that_lies_and_a_pixel_bomb():
     assert len(buf.getvalue()) < 100_000
     with pytest.raises(server_web.WebError, match="pixels"):
         server_web.shrink_image(buf.getvalue(), "image/png")
+
+
+def animated_gif(w: int, h: int, frames: int, duration: int = 70) -> bytes:
+    """An invented animation: a square that moves one step a frame."""
+    from PIL import Image, ImageDraw
+    import io
+    out = []
+    for i in range(frames):
+        im = Image.new("RGB", (w, h), (20, 40, 60))
+        ImageDraw.Draw(im).rectangle((i * w // (frames + 1), h // 4, i * w // (frames + 1) + w // 5, h // 2), fill=(250, 200, 0))
+        out.append(im.convert("P", palette=Image.Palette.ADAPTIVE))
+    buf = io.BytesIO()
+    out[0].save(buf, "GIF", save_all=True, append_images=out[1:], duration=duration, loop=0)
+    return buf.getvalue()
+
+
+def test_shrink_image_keeps_an_animated_gif_moving_for_a_chapter_and_still_for_a_model():
+    Image = pytest.importorskip("PIL.Image")
+    import io
+    data = animated_gif(300, 200, 6)
+    moving, mime = server_web.shrink_image(data, "image/gif", animate=True)
+    assert (moving, mime) == (data, "image/gif")      # it fits: kept as it came, every frame read by Pillow
+    still, mime = server_web.shrink_image(data, "image/gif")
+    assert mime == "image/jpeg"                        # view_images and every other caller: the first frame
+    with Image.open(io.BytesIO(still)) as im:
+        assert im.size == (300, 200)
+    one = io.BytesIO()
+    Image.new("RGB", (40, 30), (0, 128, 255)).save(one, "GIF")
+    assert server_web.shrink_image(one.getvalue(), "", animate=True)[1] == "image/jpeg"   # not animated
+
+
+def test_shrink_image_resizes_a_large_animation_frame_by_frame():
+    Image = pytest.importorskip("PIL.Image")
+    import io
+    data = animated_gif(1600, 800, 5, duration=120)
+    moving, mime = server_web.shrink_image(data, "image/gif", animate=True)
+    assert mime == "image/gif"
+    with Image.open(io.BytesIO(moving)) as im:
+        assert im.size == (1200, 600) and im.n_frames == 5
+        assert im.info.get("duration") == 120 and im.info.get("loop") == 0
+
+
+def test_shrink_image_keeps_an_animation_past_its_bounds_as_a_still(monkeypatch):
+    pytest.importorskip("PIL.Image")
+    data = animated_gif(300, 200, 6)
+    monkeypatch.setattr(server_images, "MAX_ANIMATION_FRAMES", 5)
+    assert server_web.shrink_image(data, "", animate=True)[1] == "image/jpeg"
+    monkeypatch.setattr(server_images, "MAX_ANIMATION_FRAMES", 400)
+    monkeypatch.setattr(server_images, "MAX_ANIMATION_DECODED_PIXELS", 300 * 200 * 5)
+    assert server_web.shrink_image(data, "", animate=True)[1] == "image/jpeg"
+    monkeypatch.setattr(server_images, "MAX_ANIMATION_DECODED_PIXELS", 200_000_000)
+    monkeypatch.setattr(server_images, "MAX_ANIMATION_BYTES", len(data) - 1)   # too big to keep, and resizing would not shrink it
+    monkeypatch.setattr(server_images, "MIN_ANIMATION_SIDE", 1000)
+    assert server_web.shrink_image(data, "", animate=True)[1] == "image/jpeg"
+
+
+def test_an_animation_with_a_broken_later_frame_is_kept_as_its_first_frame():
+    Image = pytest.importorskip("PIL.Image")
+    import io
+    data = animated_gif(300, 200, 6)
+    broken = data[:len(data) * 2 // 3] + b"\x00" * 50 + b";"
+    small, mime = server_web.shrink_image(broken, "", animate=True)
+    assert mime == "image/jpeg"
+    with Image.open(io.BytesIO(small)) as im:
+        assert im.size == (300, 200)
+
+
+def oversized_frame_gif(screen: int, frame: int, frames: int, tall: int = 1) -> bytes:
+    """A GIF whose frames after the first declare an extent past its logical screen (hand-built: Pillow writes none)."""
+    import struct
+    def lzw_solid(n: int) -> bytes:
+        # Minimum code size 2: clear (4), then single-pixel codes of colour 0, re-cleared before codes grow past 3 bits.
+        bits, out, acc, nb = [], bytearray(), 0, 0
+        codes = [4]
+        for k in range(n):
+            codes.append(0)
+            if (k + 1) % 2 == 0:
+                codes.append(4)
+        codes.append(5)
+        for c in codes:
+            acc |= c << nb
+            nb += 3
+            while nb >= 8:
+                out.append(acc & 0xFF); acc >>= 8; nb -= 8
+        if nb:
+            out.append(acc & 0xFF)
+        blocks = b"".join(bytes([len(out[i:i + 255])]) + bytes(out[i:i + 255]) for i in range(0, len(out), 255))
+        return b"\x02" + blocks + b"\x00"
+    gif = b"GIF89a" + struct.pack("<HHBBB", screen, screen, 0x80, 0, 0) + b"\x00\x00\x00\xff\xff\xff"
+    gif += b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+    for i in range(frames):
+        w = screen if i == 0 else frame
+        gif += b"\x21\xf9\x04\x00\x05\x00\x00\x00"
+        # A later frame may claim `tall` rows while its data holds one: Pillow sizes the canvas from the claim.
+        gif += b"\x2c" + struct.pack("<HHHHB", 0, 0, w, 1 if i == 0 else tall, 0) + lzw_solid(w)
+    return gif + b";"
+
+
+def test_a_gif_whose_later_frame_reaches_past_its_screen_is_kept_still():
+    Image = pytest.importorskip("PIL.Image")
+    import io
+    data = oversized_frame_gif(200, 3000, 3)
+    with Image.open(io.BytesIO(data)) as im:
+        im.seek(1)
+        assert im.size[0] == 3000          # Pillow grew the canvas: the case the bounds must see
+    small, mime = server_web.shrink_image(data, "", animate=True)
+    assert mime == "image/jpeg"
+    with Image.open(io.BytesIO(small)) as im:
+        assert im.size == (200, 200)       # the declared screen, not the grown canvas
+
+
+def test_the_decode_estimate_does_not_refuse_a_gif_whose_second_frame_claims_a_huge_canvas():
+    pytest.importorskip("PIL.Image")
+    data = oversized_frame_gif(200, 20000, 2, tall=20000)   # 400M pixels: Pillow refuses it as a bomb once seeked
+    assert server_web.image_decode_cost(data, server_web.IMAGE_MAX_SIDE, True) >= server_images.ANIMATION_EXTRA_BYTES
+    assert server_web.shrink_image(data, "", animate=True)[1] == "image/jpeg"
+
+
+def test_a_transparent_animation_too_large_to_animate_is_still_imported_as_a_still():
+    Image = pytest.importorskip("PIL.Image")
+    import io
+    frames = [Image.new("RGBA", (4000, 4000), (255, 0, 0, 0)), Image.new("RGBA", (4000, 4000), (0, 0, 255, 255))]
+    buf = io.BytesIO()
+    frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
+    data = buf.getvalue()
+    assert server_web.image_decode_cost(data, server_web.IMAGE_MAX_SIDE, True) == server_web.image_decode_cost(data)
+    assert server_web.shrink_image(data, "", animate=True)[1] == "image/jpeg"
+
+
+def test_image_decode_cost_reserves_an_animation_only_when_it_will_be_kept_moving():
+    pytest.importorskip("PIL.Image")
+    data = animated_gif(300, 200, 6)
+    still = server_web.image_decode_cost(data)
+    assert server_web.image_decode_cost(data, server_web.IMAGE_MAX_SIDE, True) == still + server_images.ANIMATION_EXTRA_BYTES
+
+
+def animated_webp(w: int, h: int, frames: int, duration: int = 70) -> bytes:
+    """The same invented animation as an animated WebP (what an image CDN answers for a .gif when asked for image/webp)."""
+    from PIL import Image
+    import io
+    with Image.open(io.BytesIO(animated_gif(w, h, frames, duration))) as im:
+        out = []
+        for i in range(frames):
+            im.seek(i)
+            out.append(im.convert("RGBA"))
+    buf = io.BytesIO()
+    out[0].save(buf, "WEBP", save_all=True, append_images=out[1:], duration=duration, loop=0)
+    return buf.getvalue()
+
+
+def test_an_animated_webp_stays_animated_for_a_chapter_and_still_for_a_model():
+    Image = pytest.importorskip("PIL.Image")
+    import io
+    data = animated_webp(126, 224, 6)
+    assert server_web.shrink_image(data, "image/webp", animate=True) == (data, "image/webp")
+    assert server_web.shrink_image(data, "image/webp")[1] == "image/jpeg"
+    assert server_web.image_decode_cost(data, server_web.IMAGE_MAX_SIDE, True) == server_web.image_decode_cost(data) + server_images.ANIMATION_EXTRA_BYTES
+    big = animated_webp(1600, 800, 4, duration=120)
+    moving, mime = server_web.shrink_image(big, "", animate=True)
+    assert mime == "image/webp"
+    with Image.open(io.BytesIO(moving)) as im:
+        assert im.format == "WEBP" and im.size == (1200, 600) and im.n_frames == 4 and im.info.get("loop") == 0
+        im.load()                                      # a WebP reports a frame's duration once it is decoded
+        assert im.info.get("duration") == 120
+    one = io.BytesIO()
+    Image.new("RGB", (40, 30), (0, 128, 255)).save(one, "WEBP")
+    assert server_web.shrink_image(one.getvalue(), "", animate=True)[1] == "image/jpeg"   # a still WebP: as before
+    assert server_web.image_decode_cost(one.getvalue(), server_web.IMAGE_MAX_SIDE, True) == server_web.image_decode_cost(one.getvalue())
+
+
+def _large_synthetic_gif(w: int = 800, h: int = 600, frames: int = 16) -> bytes:
+    """A genuine multi-frame Pillow GIF (> 8 MB) built from synthetic per-frame bytes."""
+    import io
+    import os
+    from PIL import Image
+    palette = [i % 256 for i in range(768)]
+    imgs = []
+    for _ in range(frames):
+        im = Image.frombytes("P", (w, h), os.urandom(w * h))
+        im.putpalette(palette)
+        imgs.append(im)
+    buf = io.BytesIO()
+    imgs[0].save(buf, "GIF", save_all=True, append_images=imgs[1:], duration=80, loop=0)
+    return buf.getvalue()
+
+
+def test_shrink_image_still_path_decodes_only_frame_zero_of_an_animated_gif(monkeypatch):
+    from PIL import GifImagePlugin, Image
+    import io
+    data = animated_gif(300, 200, 10)
+    seeks = []
+    real_seek = GifImagePlugin.GifImageFile._seek
+
+    def spy(self, frame, update_image=True):
+        seeks.append(frame)
+        return real_seek(self, frame, update_image)
+
+    monkeypatch.setattr(GifImagePlugin.GifImageFile, "_seek", spy)
+    still, mime = server_web.shrink_image(data, "image/gif", server_web.VIEW_IMAGE_MAX_SIDE, animate=False)
+    assert mime == "image/jpeg" and seeks == [0]
+    with Image.open(io.BytesIO(still)) as im:
+        assert im.size == (300, 200)
+
+
+def test_large_animated_gif_over_8mb_works_in_view_images_and_web_images(monkeypatch):
+    from PIL import GifImagePlugin, Image
+    import io
+    data = _large_synthetic_gif(800, 600, 16)
+    assert 8 * 1024 * 1024 < len(data) < server_web.MAX_IMAGE_BYTES
+    disposed = []
+
+    class Resp:
+        status = 200
+        headers = {"content-type": "image/gif", "content-length": str(len(data))}
+
+        async def body(self):
+            return data
+
+        async def dispose(self):
+            disposed.append(1)
+
+    class Requests:
+        async def get(self, url, headers, max_redirects, timeout):
+            return Resp()
+
+    class Context:
+        request = Requests()
+
+        async def close(self):
+            pass
+
+    class Chromium:
+        async def new_context(self, **kwargs):
+            return Context()
+
+    class Browser:
+        user_agent = "Chromium/1"
+
+        async def get(self):
+            return Chromium()
+
+        async def host_blocked(self, host, port=None, lan=frozenset()):
+            return False
+
+        async def page_html(self, url, lan=frozenset(), frames=True):
+            return url, "<html><body><p>Paragraph text.</p><img src='https://cdn.example/large.gif' width='800'></body></html>"
+
+    monkeypatch.setattr(server_web, "_browser", Browser())
+    monkeypatch.setattr(server_web, "_page_cache", server_web.OrderedDict())
+    monkeypatch.setattr(server_web, "available", lambda: True)
+
+    seeks = []
+    real_seek = GifImagePlugin.GifImageFile._seek
+    monkeypatch.setattr(GifImagePlugin.GifImageFile, "_seek", lambda self, frame, update_image=True: seeks.append(frame) or real_seek(self, frame, update_image))
+    viewed = asyncio.run(server_web.view_images("alice", ["https://cdn.example/large.gif"]))
+    assert seeks == [0]
+    assert viewed[0]["dataUrl"].startswith("data:image/jpeg;base64,")
+    assert viewed[0]["bytes"] < 1024 * 1024
+    with Image.open(io.BytesIO(base64.b64decode(viewed[0]["dataUrl"].split(",", 1)[1]))) as im:
+        assert max(im.size) <= server_web.VIEW_IMAGE_MAX_SIDE
+
+    monkeypatch.setattr(GifImagePlugin.GifImageFile, "_seek", real_seek)
+    fetched = asyncio.run(server_web.web_images("alice", "https://site.example.com/post", [1]))
+    assert fetched[0]["dataUrl"].startswith("data:image/gif;base64,")
+    assert fetched[0]["bytes"] <= server_images.MAX_ANIMATION_BYTES
+    with Image.open(io.BytesIO(base64.b64decode(fetched[0]["dataUrl"].split(",", 1)[1]))) as im:
+        assert im.format == "GIF" and im.n_frames == 16
+    assert len(disposed) == 2
+
+
+def test_a_model_is_shown_a_gif_as_a_still():
+    from wc_agent.tools.web import stills_for_model
+
+    class Vision:
+        def __init__(self):
+            self.asked = []
+
+        async def view(self, srcs):
+            self.asked.append(srcs)
+            return [{"dataUrl": "data:image/jpeg;base64,U1RJTEw="} for _ in srcs]
+
+    class Ctx:
+        vision = Vision()
+
+    urls = ["data:image/png;base64,UE5H", "data:image/gif;base64,R0lG", "data:image/webp;base64,UklG"]
+    assert asyncio.run(stills_for_model(Ctx(), urls)) == ["data:image/png;base64,UE5H", "data:image/jpeg;base64,U1RJTEw=", "data:image/jpeg;base64,U1RJTEw="]
+    assert Ctx.vision.asked == [["data:image/gif;base64,R0lG", "data:image/webp;base64,UklG"]]
 
 
 LITE_HTML = """<html><body><table>
@@ -562,6 +1221,67 @@ def test_a_task_read_without_a_model_says_to_read_in_parts():
     fake = _book_with_long_chapter()
     out = run_tool(analyze_book_tool, {"task": "t"}, fake.ctx)
     assert not out["ok"] and "read it part by part" in out["content"]
+
+
+
+# ── the read caps follow the model's window (read_and_list.md §2a) ───────────
+
+def test_read_caps_follow_the_prompt_target():
+    from wc_agent.tools.book_reads import read_caps
+    assert read_caps(0) == (60_000, 20_000)            # no window known: the old caps
+    assert read_caps(200_000) == (60_000, 20_000)      # grok's price line, a 200k Claude: unchanged
+    assert read_caps(1_000_000) == (150_000, 50_000)   # a 1M window: capped, not 300k
+    assert read_caps(2_097_152) == (150_000, 50_000)
+    assert read_caps(128_000) == (60_000, 20_000)      # a fallback window (gpt-5.x, an unlisted grok): never less than before
+    assert read_caps(131_072) == (60_000, 20_000)
+    assert read_caps(100_000) == (30_000, 20_000)
+    assert read_caps(32_768) == (9_830, 9_830)         # a small local model gets less than before
+    assert read_caps(1_000) == (8_000, 8_000)
+
+
+def test_a_big_window_reads_a_long_chapter_whole_even_with_a_task():
+    from wc_agent.tools.book_reads import read_caps
+    fake = _book_with_long_chapter()
+    spy = _AnalyzeSpy()
+    fake.ctx.analyze = spy
+    fake.ctx.run.read_call_cap, fake.ctx.run.read_chapter_cap = read_caps(1_000_000)
+    out = run_tool(analyze_book_tool, {"task": "t", "chapters": ["2", "3"]}, fake.ctx)
+    assert spy.seen == [] and out["ok"]                # the text, no batch outside the conversation
+    assert "Stopped at" not in out["content"] and "长29" in out["content"]
+
+
+def test_a_big_window_reads_100k_of_chapters_in_one_call():
+    from wc_agent.tools.book_reads import read_caps
+    chapters = [{"id": f"doc-{i}", "title": f"第{i}章", "content": "".join(f"<p>{'长' * 1000}{i}-{j}</p>" for j in range(18))} for i in range(2, 8)]
+    fake = FakeBook("<p>序章。</p>", chapters=chapters)                 # six chapters of 18,000+ characters: ≈110k
+    spy = _AnalyzeSpy()
+    fake.ctx.analyze = spy
+    fake.ctx.run.read_call_cap, fake.ctx.run.read_chapter_cap = read_caps(1_000_000)
+    out = run_tool(analyze_book_tool, {"task": "t", "chapters": [str(n) for n in range(2, 8)]}, fake.ctx)
+    assert spy.seen == [] and out["ok"] and "Not returned" not in out["content"] and "长7-17" in out["content"]
+
+
+def test_a_big_window_sends_a_30k_attachment_part_to_batches():
+    from wc_agent.tools.book_reads import read_caps
+    fake = book_with_long_text()
+    spy = _AnalyzeSpy()
+    fake.ctx.analyze = spy
+    fake.ctx.run.read_call_cap, fake.ctx.run.read_chapter_cap = read_caps(1_000_000)
+    paras = asyncio.run(fake.ctx.attachments.paragraphs(fake.ctx.attachments.meta[0]["id"]))
+    end, size = 0, 0
+    while size < 30_000:
+        size += len(paras[end]) + 6
+        end += 1
+    run_tool(analyze_book_tool, {"task": "t", "chapters": ["A1"], "paragraphs": f"1-{end}"}, fake.ctx)
+    assert spy.seen                                    # over an attachment's 20k: notes, not a cut read
+
+
+def test_a_big_window_still_reads_an_attachment_in_20k_parts():
+    from wc_agent.tools.book_reads import read_caps
+    fake = book_with_long_text()
+    fake.ctx.run.read_call_cap, fake.ctx.run.read_chapter_cap = read_caps(1_000_000)
+    out = run_tool(read_chapter_tool, {"chapters": ["A1"]}, fake.ctx)
+    assert out["ok"] and len(out["content"]) < 21_000 and fake.ctx.run.attachment_chars <= 20_000
 
 
 # ── exploring links, saving pages (attachments_and_web.md §3) ─────────────────
@@ -825,6 +1545,26 @@ def test_view_images_with_a_task_looks_at_every_picture_outside_the_conversation
     assert "Looked at 40 of A2" in out["content"] and "image 40 (¶43): 一张图" in out["content"]
     assert "image 1 (¶4) — token {{IMAGE_PLACEHOLDER_" in out["content"]
     assert out["trace"] == '🖼️ looked at 40 pictures of A2 "附图页" (5 batch(es))'
+
+
+def test_a_stop_while_looking_at_pictures_reads_as_stopped():
+    """A Stop ends the batch in flight with an error too: the outcome carries both, and it showed as a failure."""
+    from wc_agent.tools.view_images import view_images_tool
+    imgs = "".join(f'<p>段{n}</p><p><img src="https://img.example.com/{n}.jpg"></p>' for n in range(1, 3))
+    fake = FakeBook(imgs)
+
+    class Vision:
+        async def view(self, srcs):
+            return [{"dataUrl": "data:image/jpeg;base64,AA=="} for _ in srcs]
+
+    class StoppedLook:
+        async def look(self, task, items, on_progress):
+            return {"lines": ["image 1 (¶2): 一张图"], "batches": 1, "total": 2, "stopped": True, "failed": "stopped"}
+    fake.ctx.vision = Vision()
+    fake.ctx.analyze = StoppedLook()
+    out = run_tool(view_images_tool, {"task": "描述"}, fake.ctx)
+    assert "Stopped by the user after batch 1 of 2" in out["content"] and ": stopped." not in out["content"]
+    assert out["trace"].endswith("(stopped)")
 
 
 def test_view_images_with_a_task_on_a_chapter_loads_its_pictures_first():

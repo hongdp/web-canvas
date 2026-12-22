@@ -8,14 +8,12 @@
  * generation therefore runs as a job inside the FastAPI backend and the tab
  * is only a reader that may detach and re-attach at any character offset.
  *
- * The job buffer on the server is the source of truth; this module keeps just
- * enough in localStorage (`{ jobId, meta, offset }`) to find its way back
- * after the tab is destroyed.
+ * The job buffer on the server is the source of truth: this module keeps no
+ * record of its own, and what the server still holds is asked of it
+ * (`findJobsForBubbles`).
  */
 import type { LLMMessage, ProviderConfig, StreamCallbacks, ThinkingBlock } from '../types/llm'
-import { localStorage } from '../store/persistence'
 import { useAppStore } from '../store/useAppStore'
-import { readSSEDataLines } from './llm'
 
 /** Opaque-to-the-server job description, echoed back by `/api/generate/active`. */
 export interface RemoteJobMeta {
@@ -34,13 +32,6 @@ export interface RemoteJobMeta {
   selectedText?: string
 }
 
-export interface PersistedGenerationJob {
-  jobId: string
-  meta: RemoteJobMeta
-  /** Characters of the job buffer this client has already rendered. */
-  offset: number
-}
-
 export interface RemoteJobInfo {
   jobId: string
   status: 'running' | 'done' | 'error' | 'aborted'
@@ -49,9 +40,6 @@ export interface RemoteJobInfo {
   createdAt?: string
   updatedAt?: string
 }
-
-/** Namespaced like every other client-owned key (see store/persistence.ts). */
-const ACTIVE_JOB_KEY = 'web_canvas_active_generation'
 
 /**
  * Thrown only when the job could not be STARTED (backend down, 4xx/5xx, no
@@ -77,37 +65,6 @@ class StreamRefusedError extends Error {
   }
 }
 
-// The job this tab is currently reading. Module-level (single owner) so the
-// stop button can abort it without threading the id through the UI.
-let activeJobId: string | null = null
-
-// ── Persisted job record ──────────────────────────────────────────────────────
-
-export function readPersistedJob(): PersistedGenerationJob | null {
-  const raw = localStorage.getItem(ACTIVE_JOB_KEY)
-  if (!raw) return null
-  try {
-    const parsed = JSON.parse(raw) as Partial<PersistedGenerationJob>
-    if (!parsed || typeof parsed.jobId !== 'string') return null
-    return {
-      jobId: parsed.jobId,
-      meta: parsed.meta && typeof parsed.meta === 'object' ? parsed.meta : {},
-      offset: typeof parsed.offset === 'number' && parsed.offset >= 0 ? parsed.offset : 0
-    }
-  } catch {
-    // Corrupt record: treat it as absent rather than blocking generation.
-    return null
-  }
-}
-
-function writePersistedJob(job: PersistedGenerationJob): void {
-  localStorage.setItem(ACTIVE_JOB_KEY, JSON.stringify(job))
-}
-
-export function clearPersistedJob(): void {
-  localStorage.removeItem(ACTIVE_JOB_KEY)
-}
-
 // ── Requests ──────────────────────────────────────────────────────────────────
 
 /** Same cookie session + double-submit CSRF header the store's writes send. */
@@ -118,12 +75,6 @@ function apiHeaders(): Record<string, string> {
   }
 }
 
-/**
- * True when generation should run on the backend: the endpoints are
- * session-scoped, so a logged-out client has nowhere to put the job.
- * Read lazily (never at module load) to keep the store graph out of the
- * import cycle.
- */
 /**
  * Re-attach attempts after a stream ends without a terminal event. One is
  * enough to ride out a proxy hiccup; a job that no longer exists fails its
@@ -151,14 +102,61 @@ function parseThinkingBlock(raw: unknown): ThinkingBlock | null {
   return null
 }
 
+/**
+ * True when generation should run on the backend: the endpoints are
+ * session-scoped, so a logged-out client has nowhere to put the job.
+ * Read lazily (never at module load) to keep the store graph out of the
+ * import cycle.
+ */
 export function isRemoteGenerationAvailable(): boolean {
   return !!useAppStore.getState().user
 }
 
 /**
+ * Splits an SSE response body into its `data:` payloads, keeping partial
+ * lines across reads. Throws on abort or transport failure; the caller owns
+ * error reporting.
+ */
+async function readSSEDataLines(
+  response: Response,
+  onData: (data: string) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const reader = response.body?.getReader()
+  if (!reader) throw new Error('Response body is not readable')
+
+  const decoder = new TextDecoder()
+  let buffer = ''
+
+  while (true) {
+    if (signal?.aborted) {
+      throw new Error('Stream aborted by user')
+    }
+    const { value, done } = await reader.read()
+    if (done) break
+
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split('\n')
+
+    // Keep the last incomplete line in the buffer
+    buffer = lines.pop() || ''
+
+    for (const line of lines) {
+      const trimmed = line.trim()
+      if (trimmed.startsWith('data:')) onData(trimmed.slice(5).trim())
+    }
+  }
+
+  // Process any remaining buffer content
+  if (buffer && buffer.startsWith('data:')) {
+    onData(buffer.slice(5).trim())
+  }
+}
+
+/**
  * Attach to a job's SSE stream from `fromOffset` and map its events onto the
  * shared StreamCallbacks contract. Never throws: transport problems are
- * reported through `onError`, exactly like the direct provider paths.
+ * reported through `onError`.
  */
 async function attachToJob(
   jobId: string,
@@ -266,17 +264,14 @@ async function attachToJob(
         fullText += text
         callbacks.onChunk(text)
         // The server sends the buffer length AFTER this event; advancing the
-        // persisted offset only once the chunk is rendered is what makes a
-        // reconnect gap-free and duplicate-free.
+        // offset only once the chunk is rendered is what makes a reconnect
+        // gap-free and duplicate-free.
         offset = typeof event.offset === 'number' ? event.offset : offset + text.length
-        persistOffset(jobId, offset)
       } else if (event.type === 'done') {
         terminal = true
-        clearActiveJob(jobId)
         callbacks.onDone(fullText, event.usage)
       } else if (event.type === 'error') {
         terminal = true
-        clearActiveJob(jobId)
         callbacks.onError(new Error(event.message || 'Remote generation failed'))
       }
     }, signal)
@@ -290,8 +285,7 @@ async function attachToJob(
         await new Promise(resolve => setTimeout(resolve, streamReconnect.delayMs))
         return attachToJob(jobId, offset, callbacks, signal, reconnectsLeft - 1, fullText, thinkingBlocksSeen, responseItemsSeen)
       }
-      // Keep the persisted record: a later page load can still pick the job up
-      // if it survived. Reporting beats pretending a truncated answer is whole.
+      // Reporting beats pretending a truncated answer is whole.
       callbacks.onError(new Error('Generation stream disconnected before completion'))
     }
   } catch (error) {
@@ -310,18 +304,6 @@ async function attachToJob(
     }
     callbacks.onError(error instanceof Error ? error : new Error(String(error)))
   }
-}
-
-function persistOffset(jobId: string, offset: number): void {
-  const persisted = readPersistedJob()
-  if (!persisted || persisted.jobId !== jobId) return
-  writePersistedJob({ ...persisted, offset })
-}
-
-function clearActiveJob(jobId: string): void {
-  if (activeJobId === jobId) activeJobId = null
-  const persisted = readPersistedJob()
-  if (!persisted || persisted.jobId === jobId) clearPersistedJob()
 }
 
 /**
@@ -379,19 +361,7 @@ export async function startRemoteGeneration(
     )
   }
 
-  activeJobId = jobId
-  writePersistedJob({ jobId, meta, offset: 0 })
   await attachToJob(jobId, 0, callbacks, signal)
-}
-
-/** Jobs the backend still knows about for this session (running or retained). */
-export async function fetchActiveGenerations(): Promise<RemoteJobInfo[]> {
-  const response = await fetch('/api/generate/active')
-  if (!response.ok) {
-    throw new Error(`Failed to list active generations (${response.status})`)
-  }
-  const data = await response.json()
-  return Array.isArray(data) ? (data as RemoteJobInfo[]) : []
 }
 
 /**
@@ -407,12 +377,11 @@ export type BubbleJobLookup =
  * Find the job that can still fill each of these assistant bubbles, keyed by
  * message id.
  *
- * The localStorage record is a hint, not the truth: it lives in ONE browser on
- * ONE origin, in a single slot any other generation overwrites. A turn sent
- * from the desktop and opened on the phone — or over the LAN address instead
- * of localhost — has no record at all, and used to be declared "Interrupted"
- * while its job was running. The server echoes `meta.assistantMessageId` for
- * every job it holds, which is enough to find the way back without one.
+ * The server is the only one asked: a turn sent from the desktop and opened
+ * on the phone — or over the LAN address instead of localhost — leaves nothing
+ * in this browser, and used to be declared "Interrupted" while its job was
+ * running. The server echoes `meta.assistantMessageId` for every job it holds,
+ * which is enough to find the way back.
  *
  * Any status qualifies: a finished job replays its answer, an errored one its
  * real error — both better than a guess. The no-action retry re-issues a turn

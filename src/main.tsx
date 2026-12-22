@@ -3,6 +3,10 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.tsx'
 import { initializeStoreFromServer } from './store/useAppStore'
+import { installPreventMobileZoom } from './utils/preventMobileZoom'
+
+// Prevent iOS Safari pinch-zoom gestures (complements viewport meta + CSS touch-action).
+installPreventMobileZoom()
 
 // Trigger store local hydration and remote synchronization asynchronously,
 // without blocking the initial render of the application shell.

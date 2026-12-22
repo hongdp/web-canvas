@@ -12,6 +12,7 @@ import os
 import httpx
 import pytest
 
+import server_images
 import server_web
 from test_runs import book  # noqa: F401 — `book` is a fixture (a logged-in alice)
 
@@ -192,6 +193,39 @@ def test_the_format_comes_from_the_bytes_not_the_content_type(net):
     assert fake["error"] == server_web.PASTE_IMAGE_ERROR
 
 
+def test_a_pasted_animated_gif_stays_animated(net):
+    from test_attachments_web import animated_gif
+    routes, _, _ = net
+    data = animated_gif(300, 200, 6)
+    routes["pics.example/moving.gif"] = (200, {"content-type": "image/gif"}, data)
+    out = asyncio.run(server_web.paste_images(["http://pics.example/moving.gif"]))
+    assert out[0]["dataUrl"] == "data:image/gif;base64," + base64.b64encode(data).decode()
+
+
+def test_a_pasted_gif_a_cdn_sends_as_an_animated_webp_stays_animated(net):
+    """Live: a .gif address answered with an animated WebP (the fetch asks for image/webp) came in as a JPEG still."""
+    from test_attachments_web import animated_webp
+    routes, _, _ = net
+    data = animated_webp(126, 224, 6)
+    routes["pics.example/moving.gif"] = (200, {"content-type": "image/webp"}, data)
+    out = asyncio.run(server_web.paste_images(["http://pics.example/moving.gif"]))
+    assert out[0]["dataUrl"] == "data:image/webp;base64," + base64.b64encode(data).decode()
+
+
+def test_a_pasted_animated_gif_over_8mb_is_imported_within_the_animation_cap(net):
+    from PIL import Image
+    from test_attachments_web import _large_synthetic_gif
+    routes, _, _ = net
+    data = _large_synthetic_gif(800, 600, 16)
+    assert 8 * 1024 * 1024 < len(data) < server_web.MAX_IMAGE_BYTES
+    routes["pics.example/large.gif"] = (200, {"content-type": "image/gif", "content-length": str(len(data))}, data)
+    out = asyncio.run(server_web.paste_images(["http://pics.example/large.gif"]))
+    assert "dataUrl" in out[0] and out[0]["dataUrl"].startswith("data:image/gif;base64,")
+    assert out[0]["bytes"] <= server_images.MAX_ANIMATION_BYTES
+    with Image.open(io.BytesIO(base64.b64decode(out[0]["dataUrl"].split(",", 1)[1]))) as im:
+        assert im.format == "GIF" and im.n_frames == 16 and max(im.size) < 800
+
+
 def test_an_image_that_does_not_decode_is_a_failure(net):
     routes, _, _ = net
     good = png(10, 10)
@@ -284,7 +318,7 @@ def test_a_declared_length_over_the_cap_is_refused_before_the_body_is_read(net, 
         yield small
 
     async def handler(request):
-        return httpx.Response(200, headers={"content-length": "5000"}, content=body())
+        return httpx.Response(200, headers={"content-length": " 5000 "}, content=body())
 
     use_handler(monkeypatch, handler)
     out = asyncio.run(server_web.paste_images(["http://pics.example/declared.png"]))
@@ -451,7 +485,7 @@ def test_a_large_jpeg_is_scaled_while_it_decodes_and_turned_after_shrinking(monk
 # for "a deadline passed", with wide margins.
 
 def test_a_format_that_cannot_be_drafted_has_the_lower_pixel_cap(monkeypatch):
-    monkeypatch.setattr(server_web, "MAX_UNDRAFTED_PIXELS", 100 * 100)
+    monkeypatch.setattr(server_images, "MAX_UNDRAFTED_PIXELS", 100 * 100)
     with pytest.raises(server_web.WebError):
         server_web.shrink_image(png(200, 200), "")
     small, _ = server_web.shrink_image(image("JPEG", 200, 200), "")   # JPEG keeps MAX_IMAGE_PIXELS
@@ -460,7 +494,7 @@ def test_a_format_that_cannot_be_drafted_has_the_lower_pixel_cap(monkeypatch):
 
 def test_an_image_over_the_pixel_budget_is_a_failure(net):
     routes, _, _ = net
-    big = server_web.MAX_UNDRAFTED_PIXELS
+    big = server_images.MAX_UNDRAFTED_PIXELS
     side = int(big ** 0.5) + 10
     from PIL import Image
     buf = io.BytesIO()
@@ -806,10 +840,10 @@ def test_a_jpeg_with_too_many_scans_is_refused(monkeypatch):
     data = buf.getvalue()
     scans = data.count(b"\xff\xda")
     assert scans > 1
-    monkeypatch.setattr(server_web, "MAX_JPEG_SCANS", scans - 1)
+    monkeypatch.setattr(server_images, "MAX_JPEG_SCANS",scans - 1)
     with pytest.raises(server_web.WebError):
         server_web.shrink_image(data, "")
-    monkeypatch.setattr(server_web, "MAX_JPEG_SCANS", scans)
+    monkeypatch.setattr(server_images, "MAX_JPEG_SCANS",scans)
     assert server_web.shrink_image(data, "")[0]
 
 
@@ -821,7 +855,7 @@ def test_a_decode_is_budgeted_by_its_bytes_alpha_counting_double(monkeypatch):
         Image.new(mode, (100, 100)).save(buf, "PNG")
         return buf.getvalue()
 
-    monkeypatch.setattr(server_web, "MAX_DECODE_BYTES", 100 * 100 * 9)
+    monkeypatch.setattr(server_images, "MAX_DECODE_BYTES", 100 * 100 * 9)
     assert server_web.shrink_image(encoded("RGB"), "")[0]          # 7 bytes a pixel: within
     with pytest.raises(server_web.WebError):
         server_web.shrink_image(encoded("RGBA"), "")                # 11 bytes a pixel: over
@@ -847,9 +881,9 @@ def test_the_startup_warning_and_the_refusal_follow_one_rule(proxy):
 _MEASURE = """
 import io, sys
 sys.path.insert(0, sys.argv[1])
-import server_web
+import server_images
 from PIL import Image
-server_web.MAX_DECODE_BYTES = 10 ** 12
+server_images.MAX_DECODE_BYTES = 10 ** 12
 data = open(sys.argv[2], "rb").read()
 Image.open(io.BytesIO(data)).size
 
@@ -860,7 +894,7 @@ def status(key):
 
 open("/proc/self/clear_refs", "w").write("5")   # reset the peak (VmHWM) to the current RSS
 base = status("VmRSS:")
-server_web.shrink_image(data, "")
+server_images.shrink_image(data, "")
 print(status("VmHWM:") - base)
 """
 
@@ -886,7 +920,7 @@ def test_the_decode_budget_covers_what_a_decode_really_takes(tmp_path, fmt, mode
         im = im.convert("CMYK")
     path = tmp_path / f"probe.{fmt.lower()}"
     im.save(path, fmt, **save)
-    out = subprocess.run([sys.executable, "-c", _MEASURE, os.path.dirname(server_web.__file__), str(path)],
+    out = subprocess.run([sys.executable, "-c", _MEASURE, os.path.dirname(server_images.__file__), str(path)],
                          capture_output=True, text=True, check=True)
     measured = int(out.stdout.strip().splitlines()[-1])
     estimate = server_web.image_decode_cost(path.read_bytes())
@@ -899,13 +933,13 @@ def test_jpeg_frames_report_their_sampling():
     def frame(mode, **save):
         buf = io.BytesIO()
         Image.new(mode, (64, 64)).save(buf, "JPEG", **save)
-        return server_web.jpeg_frame(buf.getvalue())
+        return server_images.jpeg_frame(buf.getvalue())
 
     assert frame("RGB") == (0xC0, ((2, 2), (1, 1), (1, 1)))
     assert frame("RGB", progressive=True)[0] == 0xC2
-    assert server_web.samples_per_pixel(frame("RGB")[1]) == 1.5
-    assert server_web.samples_per_pixel(frame("RGB", subsampling=0)[1]) == 3
-    assert server_web.samples_per_pixel(frame("CMYK")[1]) == 4
+    assert server_images.samples_per_pixel(frame("RGB")[1]) == 1.5
+    assert server_images.samples_per_pixel(frame("RGB", subsampling=0)[1]) == 3
+    assert server_images.samples_per_pixel(frame("CMYK")[1]) == 4
 
 
 def test_a_wide_jpeg_drafts_to_the_thumbnails_real_target(monkeypatch):
@@ -935,8 +969,8 @@ def test_a_progressive_jpeg_is_budgeted_for_its_full_size_coefficients_by_its_sa
         Image.new("RGB", (1000, 1000)).save(buf, "JPEG", **save)
         return server_web.image_decode_cost(buf.getvalue(), 1000)
 
-    drafted = server_web.DECODE_BYTES_PER_PIXEL[("JPEG", False)] * 1000 * 1000
-    per_sample = server_web.DECODE_BYTES_PER_COEFFICIENT_SAMPLE * 1000 * 1000
+    drafted = server_images.DECODE_BYTES_PER_PIXEL[("JPEG", False)] * 1000 * 1000
+    per_sample = server_images.DECODE_BYTES_PER_COEFFICIENT_SAMPLE * 1000 * 1000
     assert cost() == int(drafted)
     assert cost(progressive=True) == int(drafted + 1.5 * per_sample)            # 4:2:0
     assert cost(progressive=True, subsampling=0) == int(drafted + 3 * per_sample)   # 4:4:4
@@ -947,7 +981,7 @@ def test_one_large_decode_may_run_alone(monkeypatch):
     buf = io.BytesIO()
     Image.effect_noise((3000, 2000), 64).convert("RGB").save(buf, "WEBP")   # an ordinary photo-sized WebP
     data = buf.getvalue()
-    assert 96 * 1024 * 1024 < server_web.image_decode_cost(data) <= server_web.MAX_DECODE_BYTES
+    assert 96 * 1024 * 1024 < server_web.image_decode_cost(data) <= server_images.MAX_DECODE_BYTES
     assert server_web.shrink_image(data, "")[0]
 
 
@@ -1301,7 +1335,7 @@ def test_a_lan_host_entry_may_be_limited_to_a_path(net, monkeypatch):
 
 def test_an_image_the_decoder_would_refuse_never_waits_for_decode_memory(net, monkeypatch):
     routes, _, _ = net
-    monkeypatch.setattr(server_web, "MAX_UNDRAFTED_PIXELS", 100 * 100)
+    monkeypatch.setattr(server_images, "MAX_UNDRAFTED_PIXELS", 100 * 100)
     routes["pics.example/big.png"] = (200, {}, png(200, 200))
     budgets = []
     real = server_web._decode_budget

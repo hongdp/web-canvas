@@ -9,7 +9,9 @@ behavioral specification the port must match.
 loop is `scripts/wc_agent/` alone, run by `scripts/server_runs.py`. Where
 this spec names a TypeScript file under `src/agent/`, read the Python module
 of the same name (`run.ts` → `wc_agent/run.py`, `tools/documentWrites.ts` →
-`wc_agent/tools/document_writes.py`, `reminders.ts` → `wc_text/reminders.py`, …).
+`wc_agent/tools/document_writes.py`, whose chapter state — targets, working
+copies, commits — is `wc_agent/tools/chapter_state.py`, `reminders.ts` →
+`wc_text/reminders.py`, …). The ports are `server_run_ports.py`'s.
 **Direct mode (2026-11-01):** every "reviewable diff" below holds while
 review is on, the default. With the chat input's switch on Direct
 (`reviewEdits: false`) a write lands as text instead, unless the chapter
@@ -75,7 +77,7 @@ same order as the single-shot turn it replaced.
 The registry (`ToolRegistry` + `defineTool`, `src/agent/registry.ts`) is the
 only list of tools. Offering, provider schemas, live preview and execution
 all go through it. Adding a tool takes two steps: one `defineTool({...})`
-module, then one entry in `CHAT_TOOLS` (`useChatLLM.ts`).
+module, then one entry in `CHAT_TOOLS` (`scripts/server_runs.py`).
 
 | Tool | Kind | Markup models (grok) | Tool-protocol models (local) |
 |---|---|---|---|
@@ -265,12 +267,16 @@ module, then one entry in `CHAT_TOOLS` (`useChatLLM.ts`).
   often a "create" in disguise (see "Why a run loops" below). A chapter's
   title IS its leading `<h1>` (2026-11-01): a rename rewrites that heading
   (with a version kept first when the heading read something other than the
-  old title), even when the title is already the requested one, and is
-  refused while the heading has a change under review from an earlier turn
-  (a heading the run itself wrote — `RunState.heading_changed`, kept in the
-  snapshot — is rewritten in its pending change, and the title then follows
-  on Accept; only a chapter created this run is retitled at once) and
-  when the user edited the chapter meanwhile (read it again, then rename).
+  old title), even when the title is already the requested one. A heading
+  with a change under review — this run's or an earlier turn's — is
+  rewritten inside its pending change, and the title then follows on
+  Accept (Reject restores what was there; a chapter created this run, or one
+  whose heading is itself a pending insertion — the reviewed text has no
+  heading for the title to follow — is retitled at once). A pending block
+  ahead of the heading leaves nothing to rewrite in place: refused, as before. Until 2026-11-02 an earlier turn's pending heading was
+  refused: a live turn that inserted every chapter's `<h1>` as a diff left
+  the next turn's renumbering refused 51 times. A rename is refused when the
+  user edited the chapter meanwhile (read it again, then rename).
   Titles may repeat: a title another chapter has is no refusal, and the
   result names that chapter.
   - With `replace=true`, a chapter this run created gives its text to the
@@ -362,16 +368,168 @@ module, then one entry in `CHAT_TOOLS` (`useChatLLM.ts`).
   before and after, and "No chapter was added."
 - **A selection rewrite survives the user leaving its chapter.** When the
   selection's chapter is no longer on screen at placement, the rewrite is
-  placed in the stored chapter by its text, starting from the turn's
-  original. The chapter is locked for the turn, so only the run has changed
-  it, and starting from the original also replaces a half-streamed preview.
-  `alignSelectionBlocks` lines up the block structure: a selection inside a
-  paragraph serializes as inline text while its rewrite is a `<p>`. A
-  rewrite that cannot be placed reverts any half-streamed preview and is
-  reported. On screen, a range that no longer fits is still reported and is
+  placed in the stored chapter by its text. The tab's loop started from the
+  turn's original: the chapter is locked for the turn, so only the run had
+  changed it, and starting from the original also replaced a half-streamed
+  preview (the server's placement is below).
+  `align_selection_blocks` (`wc_agent/tools/document_writes.py`) lines up
+  the block structure: a selection inside a paragraph serializes as inline
+  text while its rewrite is a `<p>`. A rewrite that cannot be placed
+  reverts any half-streamed preview and is reported. On screen, a range that no longer fits is still reported and is
   never forced in from the original. Edits beside the selection read the
   selection chapter's stored text when another chapter is open; they used
   to read the editor, which then held the other chapter.
+  On the server (2026-12-04) the preview never reaches the store, so the
+  first placement starts from the stored chapter (a write the run made
+  there before it is kept), and a placement that fails writes nothing — it
+  used to reset the chapter to the turn's text, undoing the run's own
+  writes. A selection rewrite sent again after one landed in the same run
+  (`_rewrite_again`) replaces the earlier rewrite's text
+  (`RunState.selection_written`, snapshot `selectionWritten`) where it
+  landed (`RunState.selection_anchor`, snapshot `selectionAnchor`) in the
+  run's working copy (`doc_state`) and commits it (`commit_doc`): the run's
+  other writes on that chapter (`edit_paragraphs` / `edit_document`
+  repairs, a delete made before the first rewrite) stay; it is one diff
+  from the turn's confirmed text, so Reject restores that, and in Direct
+  mode it lands as text. Where it landed is recorded as the chapter's
+  accepted reading split into top-level nodes (kept as hashes), the nodes
+  the rewrite lies in and its offsets inside them
+  (`wc_agent/tools/selection_anchor.py`), and every later write to the
+  chapter carries it forward (`follow_placement`, from `commit_html`): the
+  nodes must be there unchanged and certainly the same ones — found once
+  before and once after that write, or, when repeated, put in the same
+  place by every optimal alignment of the node sequences. If the earlier
+  rewrite's paragraph was changed since, or identical paragraphs leave it
+  open which one it is, nothing is written and the result points to
+  `edit_paragraphs` / `edit_document`. It used to be placed in the turn's
+  original and committed over the stored chapter, dropping those other
+  writes, and then at the FIRST occurrence of the earlier rewrite's text
+  anywhere in the chapter, so a phrase it shared with another paragraph
+  rewrote that paragraph instead. Known limit: a single write that both
+  copies the rewrite's exact paragraph elsewhere and changes the rewrite's
+  own paragraph reads as a move, and the copy is taken for it.
+- **A cut-off selection rewrite is not applied** (2026-12-04). A reply that
+  ended inside `<selection_replace>` — no closing tag, or only part of one —
+  had its half sentence applied as the whole rewrite.
+  `parse_assistant_response` now reports `selectionClosed`, the invocation
+  carries `unclosed`, and a native call whose arguments never parsed counts
+  as cut off too (`argumentsLost`). Nothing is written, and the live preview
+  is discarded. The result (`_cut_off_selection`, not retryable) says the
+  reply ended before its closing `</selection_replace>` tag (or that the
+  call's arguments were cut off) and that nothing was written. The first
+  cut-off of a run asks for the rewrite again, complete and closed, or in
+  parts with `edit_paragraphs`; from the second on
+  (`RunState.selection_cut_offs`, snapshot `selectionCutOffs`) it asks only
+  for the change in parts with `edit_paragraphs`, a few paragraphs per
+  call, so a rewrite too long for one reply is not re-sent until the step
+  limit. Its last sentence follows the run: the chapter is "not blocked"
+  only when nothing of the selection landed; after a landed rewrite it says
+  that rewrite stays applied, that `edit_paragraphs` and `edit_document` work
+  on the chapter and a whole rewrite (`update_document`) does not. The
+  timeline line reads "selection rewrite cut off — not applied". The bubble
+  gets the cut-off note (`canvasIssue: "truncated"`); only an ok write in a
+  LATER step than the last cut-off clears it (`AgentRun.canvas_issue_step`,
+  snapshot `canvasIssueStep`), and when the turn wrote anything
+  (`effects.canvasIssueAfterWrites`, passed on by `RunEngine.on_finish`) the
+  note says that change was not applied and the turn's other changes were
+  kept, not that the document is unchanged. As with a selection that is
+  gone, when nothing of the selection landed the chapter is open to the
+  other tools again (`_selection_left_open` resets `selection_attempted`; an
+  empty rewrite does the same).
+  The reply is not also judged by the markup checks (its kind is
+  `selection`, so no "malformed"/"undeclared" retry contradicts the result).
+  Writes to the selection's chapter in the same reply (`<edit>` blocks,
+  `<canvas chapter="…">`, marked `besideCutOff`) are held back with it —
+  they were written to go with the whole rewrite — and the result says to
+  send them again together; writes to other chapters apply as usual.
+- **The tab's selection preview** (2026-12-04). `ServerPorts` records a
+  painted selection preview (`selection_previewing`), and `discard_preview()`
+  clears it like a document preview: a `preview` event with no html for the
+  selection's chapter. A write to that chapter (`ServerPorts.commit`) ends
+  the record, so a rewrite that landed is never discarded by a later
+  `discard_preview` in the same step (a whole rewrite of another chapter);
+  the tab settles it with the step. On the tab a selection preview registers
+  as its chapter's live preview (`canvasPreviewActiveRef`, based on the
+  stored text), so every settle — the step's, a corrective's, a discard's,
+  the finish's — puts the stored text back: the server's rewrite once
+  committed, or the untouched chapter when the write was refused (cut off,
+  declined, gone). Stop keeps the half rewrite as one undo step written to
+  the store; before, it stayed on screen only. The range a preview paints
+  is found by locating the run's `selectedText` (`relocateResumedSelection`)
+  in one editor instance (`selectionEditorRef`): an editor remounted by a
+  switch to another chapter and back has the text located again, never the
+  old editor's offsets reused, and a text that is not there makes the
+  preview a no-op. The preview is a silent transaction
+  (`SILENT_PREVIEW_META`), and so is the settle while the store's
+  `selectedText` is still the turn's own selection; the selection publisher
+  (`components/selectionPublisher.ts`) never lets a silent one change the
+  store's `selectedText`. A selection the user made inside the preview is
+  collapsed by an unflagged settle, so the store lets go of it. A finished turn clears that selection only when it
+  rewrote it (`turnSpentSelection` in `hooks/chat/serverRunEvents.ts`: a
+  `touched` entry of kind `selection`, or a whole rewrite or polish of its
+  chapter) or when Stop kept a half selection rewrite while the preview was
+  still on the selection's chapter (`keptSelectionDraft`). A turn that ended
+  in an error, or was stopped before the rewrite, leaves the selection in
+  place, so the same message can be sent again; before, every finished
+  selection turn cleared it.
+- **What a write leaves open is closed** (2026-12-04). A rewrite whose HTML
+  ended `<p>text` was stored with that paragraph open, so every node after it
+  read as one block carrying pending markup and later edits there were
+  refused as under review. `balanced_write` (`wc_text/text.py`) closes what a
+  write left open the way a browser reads it (`close_unclosed_elements`) —
+  a block start closes an open `<p>`, an end tag closes the elements open
+  inside it, a stray end tag is dropped, the rest is closed at the end. It
+  adds closing tags only, except for the HTML5 formatting elements (`a`,
+  `b`, `big`, `code`, `em`, `font`, `i`, `nobr`, `s`, `small`, `strike`,
+  `strong`, `tt`, `u`): one ended at a block boundary, or by an ancestor's
+  end tag, is reopened with its start tag's own bytes where the next text or
+  inline element goes, as a browser reconstructs it — only while an end tag
+  for it that nothing else would take still follows (a paragraph split
+  inside existing formatting), so an `<em>` the write itself left open does
+  not run on. HTML whose repair would need more of the browser's parser (a
+  table or marker element, or text directly inside a container such as a
+  `<div>`, while formatting waits to be reopened) comes back unchanged
+  (`_NotRepairable`). `/>` right after an unquoted attribute value is not
+  read as self-closing (`_self_closing`). It runs on every local splice
+  (`apply_edit_blocks_locally`: `replace_selection`, `edit_document` in a
+  selection turn) and on every working-copy commit (`commit_doc`: rewrites,
+  edits, paragraph edits, copies). A chapter already
+  stored unbalanced is left as it is. A one-paragraph rewrite missing its
+  `</p>` still places inside a paragraph (`align_selection_blocks`). A
+  selection rewrite is closed on its own before it is placed
+  (`_closed_rewrite`, when what it replaces is balanced): closed with the
+  chapter, an open `<p>` ran into a deletion this run had left pending right
+  after the selection, and the rewrite was refused as "no longer where it
+  was".
+- **Paragraph edits beside a selection rewrite** (2026-12-04). The working
+  copy (`doc_state`) of the selection's chapter used to start from the turn's
+  original, so it would have diffed a landed selection rewrite away, and
+  `edit_paragraphs` was refused there. It now starts from the stored chapter
+  like every other one, a local write (`commit_local`) rebases it on what it
+  stored, and its review base stays the turn's confirmed text
+  (`_turn_review_base`: re-reading it from a stored diff would bake in what
+  `diffHtml` cannot express); `commit_local` keeps the working copy's own
+  review base, so one a `set_review_mode` switch adopted stays in force, and
+  makes sure the copy exists before it writes — a rewrite applied as text
+  before the chapter had one was otherwise not rebased by a switch to
+  review, and the next paragraph edit re-marked it as pending. So
+  `edit_paragraphs` works there — numbers and `starts_with` anchors as
+  `read` shows the chapter (accepted view), Reject
+  returns the turn's confirmed text, Accept gives what the model intended,
+  earlier pending changes stay pending. A polish of that chapter no longer
+  drops the selection rewrite either. `replace_text`, `copy_paragraphs`,
+  `web_save` into it and `rename_chapter` of its pending heading are still
+  refused in a selection turn (unchanged).
+- **Edits copied from the accepted view** (2026-12-04). In a selection turn
+  `edit_document` is spliced into the stored HTML, markup included, while
+  reads show the accepted view: a SEARCH copied from a read across a block
+  holding a pending change was "not found". When the splice leaves edits
+  out, the batch is tried on the working copy (accepted view, turn's
+  confirmed text as review base) and whichever applies more is kept — one
+  diff from the confirmed text to the corrected proposal.
+  `diffHtml` cannot mark a removed paragraph break: a selection of several
+  paragraphs rewritten as fewer rejects to their text joined in one
+  paragraph (unchanged; every word comes back).
 - **Correcting a selection rewrite in the same turn.** An edit that lands
   inside unreviewed inserted text (the selection's fresh rewrite, or any
   pending addition) changes that text in place. It is a proposal nobody has
@@ -580,7 +738,11 @@ its reminder escaping):
   a queued or paused one still queues, a run waiting on `ask_user` takes it
   as the answer); a tab-run takes it in memory. The input stays open while a
   chat turn streams (roleplay keeps the old gate). Images do not steer: a
-  message with images queues as before. Grok Build does the same with
+  message with images queues as before. Editor quick actions and messages
+  carrying a selection distinct from the running turn's (another chapter or
+  different text) also queue as their own turn rather than steering, because
+  `/steer` carries plain text only without `selectedText` or `activeDocumentId`.
+  Grok Build does the same with
   "The user sent a message while you were working:" and drains the buffer
   after every tool batch; it also converts a message that missed its turn
   into a queued prompt — ours falls back to the queue when the steer is
@@ -588,7 +750,7 @@ its reminder escaping):
 - **A claim with no write behind it is audited by the harness** (rules
   only; Grok Build's model classifier was not adopted). A reply with no
   action that claims in the first person to have written or changed
-  something (`claimsOwnWrite`, the same patterns the markup declaration
+  something (`claims_own_write` in `wc_text/text.py`, the same patterns the markup declaration
   check uses) while nothing has been written this run gets a reminder once:
   the editor's facts for the turn (writes that reached the book, chapters
   read, plan items left) and the instruction to make the write now or
@@ -749,6 +911,44 @@ noticed after ten minutes.
   Grok Build acts only on `@thinking` triggers and treats `@response` ones as
   warnings; here the server's own failure decides, since a looping chapter
   is what this app most needs caught.
+- **Why a reply ended is recorded (2026-12-04).** A reply that stopped
+  after a few dozen tokens, mid document block, finished as `done` with
+  nothing in the log but its length. Every stream reader now reports a
+  stop that is not a normal end (`GenerationJob.note_stop_reason`), in the
+  provider's own words: Anthropic's `stop_reason` other than `end_turn`,
+  `tool_use` and `stop_sequence` (`max_tokens`, `refusal`, `pause_turn`,
+  `model_context_window_exceeded`, an unknown one, or `missing` when the
+  stream closed without one), Chat Completions' `finish_reason` other than
+  `stop` / `tool_calls` / `function_call` (`length`, `content_filter`), a
+  Responses reply that ended `response.incomplete`
+  (`incomplete: <incomplete_details.reason>`) and Gemini's `finishReason`
+  other than `STOP`. It is logged at once as a warning with the job id, the
+  reason, its detail and how much had streamed (output characters and tool
+  calls), repeated on the job's summary line (`…, stop reason max_tokens`)
+  and kept in the step journal as `stopReason` — present only when
+  abnormal. The operator log never quotes the reply: its text is only in
+  the step journal (pruned after `JOURNAL_KEEP_DAYS`), under the same job id.
+  Recording changes nothing else: `max_tokens` / `length` still reach the
+  run as an unclosed write, and Gemini's other reasons still fail the job.
+- **A provider that declines partway pauses the run (2026-12-04).** An
+  Anthropic `stop_reason: "refusal"` after some text or a tool call used to
+  finish the step, and the run executed the half reply. The job now fails
+  with error kind `refusal` (`ProviderError(kind="refusal")`, classified
+  by `classify_failure`): it is not transient, so the job never sends it
+  again, and the engine's redo-once (a transient failure after output) does
+  not fire either. A server run discards the step's live preview (a
+  selection preview included: `ServerPorts.discard_preview` now clears one)
+  and pauses with reason `step_failed`, `stopReason: "refusal"` and the
+  message "The provider ended the reply partway with stop_reason "refusal";
+  nothing from that reply was applied. …". Nothing of the reply runs: the
+  driver raises before the step's calls are executed, and the steps already
+  finished in the turn keep their writes. Re-sending the same request for
+  another outcome is the user's call: `/resume` sends the step again like
+  any other resume, or they stop and rephrase. A refusal with no output at
+  all is unchanged: it ends the run with "Anthropic declined to answer this
+  request (stop_reason: refusal)." A side call (a polish chunk, an analysis
+  batch, the summary) that is declined partway fails like any other failed
+  side call, instead of returning half a text.
 - **Not built**: Grok Build's 413 image strip and its connection prewarm
   (our requests are small and not behind its edge), the resend of a looping
   turn's truncated reasoning (the retry here starts the reply over), and
@@ -780,7 +980,7 @@ What was built, in both loops:
 - **Several look-ups in one call.** `read_chapter` takes `parts` — a list of
   `{chapter, paragraphs}` — besides `chapters` plus one range; `grep` takes
   `patterns`, up to ten, each reported under its own heading with its own
-  result cap. The call budget (`READ_CALL_CAP`) is shared by the parts. The
+  result cap. The call budget (`RunState.read_call_cap`, read_and_list.md §2a) is shared by the parts. The
   descriptions say when to use them (checking several places, a fact sheet).
 - **A whole rewrite needs the text, not the HTML, of a plain chapter.** An
   `update_document` (`<canvas chapter>`) on an existing chapter was refused
@@ -803,12 +1003,12 @@ What was built, in both loops:
   the rest apply (all-or-nothing threw away two good edits of six for four
   anchors that misspelled a rare proper noun by one look-alike character);
   and an anchor matches with a slip — one character in 6–15, two from 16
-  (`anchorMatches`).
+  (`anchor_matches`, `wc_text/paragraphs.py`).
   A list entry is a paragraph of its own (`paragraphBlocks`) and an edit
-  of one stays an `<li>` (`asItems`); read accepts "1,8,10-12"; a text read
+  of one stays an `<li>` (`as_items`, `wc_text/paragraphs.py`); read accepts "1,8,10-12"; a text read
   of a formatted chapter says a whole rewrite needs its HTML. Numbers refer to the
   chapter before the call; edits apply bottom-up. The paragraphs are cut from
-  the stored HTML by position (`paragraphSpans`), so untouched text keeps
+  the stored HTML by position (`paragraph_spans`, `wc_text/paragraphs.py`), so untouched text keeps
   its exact bytes; a chapter whose HTML the splitter and the numbering do not
   agree on is refused with a pointer to edit_document. An image paragraph
   can be deleted or inserted next to, not replaced. The result is a
@@ -1452,8 +1652,8 @@ attached to the chapter index, not a version-control system and not
 timestamps.
 
 **What already works.** The ledger stores each chapter's content hash and
-re-sends any chapter whose hash changed (`planLedgerTurn`'s `'edited'`
-drop). A chapter that is IN context is always current.
+re-sends any chapter whose hash changed (`plan_ledger_turn`'s `"edited"`
+drop, `wc_text/context_ledger.py`). A chapter that is IN context is always current.
 
 **The gap.** The model cannot tell what is in context. The index header only
 says that full text appears "if it is in REFERENCED DOCUMENT CONTEXTS or is
@@ -1895,7 +2095,7 @@ interface AgentTouchedChapter {
 | `grep` | read | native | regex over every chapter's text, or only those named (lazy contents loaded first). Output "snippets" (chapter, offset, context) or "chapters" (counts). A broken regex is searched literally. Its trace names the scope ("in the whole book" or "in #13"); "→ 30 in 1 chapter(s)" without it read as "grep only searches one chapter". Chapters whose text could not be loaded are listed as not searched, not reported as having no match. Replaced `search_book` (user request, 2026-10-06): grep is the search interface models already know |
 | `open_chapter` | navigate | native | ONLY to show the user a chapter (`setActiveDocumentId`); writing never needs it (D2). Says "already open" when it is. Refused while a selection rewrite is pending |
 | `delete_chapter` | write | native (no tag form) | Deletes a chapter created this run or an empty one at once; one with text only after the user presses Delete (the turn ends asking). Runs after every other call of its reply, renames included; reports the renumbering (§0.4) |
-| `rename_chapter` | write | native (no tag form) | `{chapter, title, replace?}`. Renames an existing chapter (only what the user asked for, or one added this turn); titles may repeat; a missing chapter is answered with how one is added. `replace=true` moves a chapter created this run into the one with that title (in place, reviewable) and removes it (§0). The leading `<h1>` takes the new title (with review off, stored as text); refused while that heading has a change under review from an earlier turn, or when the user edited the chapter meanwhile. Runs last in its reply |
+| `rename_chapter` | write | native (no tag form) | `{chapter, title, replace?}`. Renames an existing chapter (only what the user asked for, or one added this turn); titles may repeat; a missing chapter is answered with how one is added. `replace=true` moves a chapter created this run into the one with that title (in place, reviewable) and removes it (§0). The leading `<h1>` takes the new title (with review off, stored as text); a heading under review is rewritten inside its pending change; refused when the user edited the chapter meanwhile. Runs last in its reply |
 | `polish_chapter` | write | native (no tag form) | D9. Only when the user asks. Rewrites the chapter chunk by chunk with the polish model, as a reviewable diff (as text with review off), and makes the model read it again before editing |
 | `analyze_book` | read | native | **Since 2026-10-10 `read` with a `task` ([read_and_list.md](read_and_list.md)); the old name is an alias.** D7. Notes from reading the whole book (or the chapters named) in batches, one model call per batch, for a task that needs all of it at once. Batches are packed by `ANALYZE_BATCH_TOKENS` per provider (tokens, converted by the text's CJK share; under each window and long-context price line — 140k for grok, whose price doubles past 200k), and an attachment can be limited to `section` (one heading or a run, "第10–20章") or `paragraphs`. A run estimated past 200,000 input tokens (`planAnalysis`) is not started: the model gets the estimate, asks the user with ask_user, and calls again with `confirmed: true` (the consent the retired toggle had; a live run read a long attachment whole for a task that needed a few chapters). Stop ends it between batches, keeping the notes so far. |
 
@@ -1946,8 +2146,9 @@ consent card for that rung), `update_chapter_summary`, `rename_chapter`,
   - **one chapter per reply** when writing several.
 
   It carries no writing guidance (CLAUDE.md rule).
-- **The parsers.** The tag parser (`parseAssistantResponse`) and the
-  streaming splitter (`splitStreamingResponse`) read the `chapter`
+- **The parsers.** The tag parser (`parse_assistant_response`,
+  `wc_text/text.py`) and the streaming splitter (`split_streaming_response`,
+  mirrored by the tab's `splitStreamingResponse`) read the `chapter`
   attribute. The splitter reports the target, because the live preview is
   routed by it.
 - **Volatile tail.** The heading over the active chapter reads "CURRENT

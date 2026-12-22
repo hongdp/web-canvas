@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useAppStore } from '../store/useAppStore'
 import { useTranslation } from '../i18n'
-import type { AgentTurnRecord, ChapterDeletionConfirm } from '../types/chat'
+import { deletionTargets, type AgentTurnRecord, type ChapterDeletionConfirm } from '../types/chat'
 import type { ServerRunAction } from '../services/serverRuns'
 
 /**
@@ -31,12 +31,16 @@ export function RunControls({ record, onAction, onAnswer, disabled }: {
 
   if (question?.confirm) {
     const c = question.confirm
+    // Several chapters one reply deletes: one question, one Delete for all (wc_agent book_reads).
+    const targets = deletionTargets(c)
+    const many = targets.length > 1
+    const list = targets.map(d => t.agent.chapterRef(d.number, d.title)).join(language === 'zh' ? '、' : ', ')
     return (
       <div className="run-controls">
-        <div className="run-controls-text">❓ {t.agent.confirmDelete(c.number, c.title, c.chars)}</div>
+        <div className="run-controls-text">❓ {many ? t.agent.confirmDeleteMany(list) : t.agent.confirmDelete(c.number, c.title, c.chars)}</div>
         <div className="run-controls-actions">
-          <button type="button" className="agent-touched-view" disabled={disabled} onClick={() => onAnswer(record, t.agent.deletedAnswer(c.number, c.title), c)}>{t.agent.deleteChapter}</button>
-          <button type="button" className="agent-touched-view" disabled={disabled} onClick={() => onAnswer(record, t.agent.keptAnswer(c.number, c.title))}>{t.agent.keepChapter}</button>
+          <button type="button" className="agent-touched-view" disabled={disabled} onClick={() => onAnswer(record, many ? t.agent.deletedManyAnswer(list) : t.agent.deletedAnswer(c.number, c.title), c)}>{t.agent.deleteChapter}</button>
+          <button type="button" className="agent-touched-view" disabled={disabled} onClick={() => onAnswer(record, many ? t.agent.keptManyAnswer(list) : t.agent.keptAnswer(c.number, c.title))}>{t.agent.keepChapter}</button>
         </div>
       </div>
     )

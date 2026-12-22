@@ -1,4 +1,4 @@
-"""Port of src/agent/tools/plan.ts — the model's checklist for a turn."""
+"""The model's checklist for a turn (formerly src/agent/tools/plan.ts, the name agentic_chat_loop.md uses)."""
 import re
 from typing import Any, Dict, List, Optional
 
@@ -48,7 +48,7 @@ async def _plan_execute(args: Dict[str, Any], ctx: ToolContext, call: Dict[str, 
         if item["status"] != "done":
             continue
         named = next((c for c in chapters if _title_key(c["title"]) in item["title"].lower() or _title_key(c["title"]) in _title_key(item["title"])), None)
-        if named and named.get("loaded") is not False and is_blank_content(named["content"]):
+        if named and is_blank_content(named["content"]):
             notes.append(f'"{item["title"]}" is marked done, but the chapter "{named["title"]}" is still empty.')
     done = sum(1 for i in updated if i["status"] in ("done", "dropped"))
     extra = [*refused, *notes]
@@ -75,7 +75,6 @@ plan_tool = Tool(
 
 
 # ── plan_done on writes (agentic_chat_loop.md §0.11) ─────────────────────────
-# Port of planDoneArg / markPlanDone / withPlanDone in src/agent/tools/plan.ts.
 
 PLAN_DONE_PARAMETER = {
     "type": "array",

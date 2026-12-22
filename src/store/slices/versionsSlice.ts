@@ -152,11 +152,24 @@ export const createVersionsSlice: StateCreator<AppState, [], [], VersionsSlice> 
     const restoredContent = content
     // A chapter's title IS its leading <h1> (utils/titleSync): the restored text's heading names it.
     const restoredTitle = reviewedH1Text(restoredContent)
-    const updatedDocs = fresh.documents.map((d) =>
-      d.id === fresh.activeDocumentId
-        ? { ...d, content: restoredContent, ...(restoredTitle ? { title: restoredTitle } : {}), updatedAt: new Date().toISOString() }
-        : d
-    )
+    // Problem: a restore changed the chapter without flagging it unsynced.
+    //   The debounced save still sent it, but a reload or a closed tab before
+    //   then dropped the restore (a load keeps only unsynced chapters), and
+    //   another tab's write replaced it without a conflict.
+    // Fix: a restore that changes the text or the title is an edit like any
+    //   other. Written here in one update with the versions, and to IndexedDB
+    //   at once, rather than through updateDocument (debounced, a second update).
+    const updatedDocs = fresh.documents.map((d) => {
+      if (d.id !== fresh.activeDocumentId) return d
+      const changed = d.content !== restoredContent || (!!restoredTitle && d.title !== restoredTitle)
+      return {
+        ...d,
+        content: restoredContent,
+        ...(restoredTitle ? { title: restoredTitle } : {}),
+        ...(changed ? { unsynced: true } : {}),
+        updatedAt: new Date().toISOString()
+      }
+    })
     saveDocumentsToIndexedDB(updatedDocs, true)
 
     // Cache content fetched just now, so a second restore needs no round trip.

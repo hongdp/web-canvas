@@ -7,7 +7,7 @@
  * is served over https, so an http image is mixed content the browser
  * refuses, and any remote host can disappear. The paste keeps the images, and the editor
  * then has the server fetch each remote one and swaps its src for the
- * returned data URL (`PastedImageImport` in components/editorExtensions.ts).
+ * returned data URL (`PastedImageImport` in components/pastedImageImport.ts).
  *
  * This module is the synchronous part, run on the pasted HTML before
  * ProseMirror parses it: forum lazy-load placeholders are replaced by the

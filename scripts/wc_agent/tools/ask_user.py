@@ -1,4 +1,4 @@
-"""Port of src/agent/tools/askUser.ts — a question the run waits on."""
+"""A question the run waits on (formerly src/agent/tools/askUser.ts, the name agentic_chat_loop.md uses)."""
 from typing import Any, Dict, Union
 
 from wc_text.jsstr import js_trim

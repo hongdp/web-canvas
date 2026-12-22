@@ -13,9 +13,11 @@ Tests that need a fake sessions file should patch
 """
 
 import re
+import hmac
 import secrets
 import hashlib
 from datetime import datetime, timezone, timedelta
+from typing import Optional
 from fastapi import APIRouter, Request, Response, HTTPException
 from fastapi.responses import JSONResponse
 
@@ -39,24 +41,42 @@ async def csrf_middleware(request: Request, call_next):
     return await call_next(request)
 
 # ── Authentication ─────────────────────────────────────────────────────────────
-def get_authenticated_username(request: Request) -> str:
+def _live_session(request: Request) -> Optional[dict]:
+    """The session the request's cookie names, when the sessions file has it with a
+    username and an expiry that has not passed; None otherwise (no cookie, an unknown
+    id, a record missing either field, an expiry that is over or does not parse)."""
     session_id = request.cookies.get("web_canvas_session")
     if not session_id:
-        raise HTTPException(status_code=401, detail="Authentication required.")
-
-    sessions = load_json_file(SESSIONS_FILE)
-    session = sessions.get(session_id)
+        return None
+    session = load_json_file(SESSIONS_FILE).get(session_id)
     if not session or "username" not in session or "expiresAt" not in session:
-        raise HTTPException(status_code=401, detail="Authentication required.")
-
+        return None
     try:
         expires_at = datetime.fromisoformat(session["expiresAt"].replace("Z", "+00:00"))
         if datetime.now(timezone.utc) > expires_at:
-            raise HTTPException(status_code=401, detail="Session expired.")
+            return None
     except Exception:
-        raise HTTPException(status_code=401, detail="Authentication required.")
+        return None
+    return session
 
+
+def get_authenticated_username(request: Request) -> str:
+    session = _live_session(request)
+    if session is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
     return session["username"]
+
+
+def _hash_password(password: str, salt_bytes: bytes) -> str:
+    """The scrypt hash of a password under an account's salt, as stored in the users file (hex)."""
+    return hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt_bytes,
+        n=16384,
+        r=8,
+        p=1,
+        dklen=64
+    ).hex()
 
 # 1. Session GET endpoint
 @router.get("/api/auth/session")
@@ -74,25 +94,17 @@ async def get_session(request: Request, response: Response):
             secure=True
         )
 
-    session_id = request.cookies.get("web_canvas_session")
-    sessions = load_json_file(SESSIONS_FILE)
-    session = sessions.get(session_id) if session_id else None
-
-    if session and "username" in session and "expiresAt" in session:
-        try:
-            expires_at = datetime.fromisoformat(session["expiresAt"].replace("Z", "+00:00"))
-            if datetime.now(timezone.utc) <= expires_at:
-                return {
-                    "loggedIn": True,
-                    "username": session["username"],
-                    "csrfToken": csrf_token,
-                    # The book to open on a device with no local state
-                    # (see server_db.record_last_active_book). None until the
-                    # account has a book.
-                    "lastActiveBookId": lookup_last_active_book_id(session["username"]),
-                }
-        except Exception:
-            pass
+    session = _live_session(request)
+    if session is not None:
+        return {
+            "loggedIn": True,
+            "username": session["username"],
+            "csrfToken": csrf_token,
+            # The book to open on a device with no local state
+            # (see server_db.record_last_active_book). None until the
+            # account has a book.
+            "lastActiveBookId": lookup_last_active_book_id(session["username"]),
+        }
 
     return {"loggedIn": False, "csrfToken": csrf_token}
 
@@ -117,22 +129,11 @@ async def register_user(request: Request):
         raise HTTPException(status_code=400, detail="Username is already taken.")
 
     salt_bytes = secrets.token_bytes(16)
-    salt_hex = salt_bytes.hex()
-
-    dk = hashlib.scrypt(
-        password.encode("utf-8"),
-        salt=salt_bytes,
-        n=16384,
-        r=8,
-        p=1,
-        dklen=64
-    )
-    hash_hex = dk.hex()
 
     users[username] = {
         "username": username,
-        "salt": salt_hex,
-        "hash": hash_hex
+        "salt": salt_bytes.hex(),
+        "hash": _hash_password(password, salt_bytes)
     }
     save_json_file(USERS_FILE, users)
 
@@ -148,23 +149,21 @@ async def login_user(request: Request, response: Response):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid request.")
 
+    # A missing or non-text name or password cannot match any account.
+    if not isinstance(username, str) or not isinstance(password, str):
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
     users = load_json_file(USERS_FILE)
     user = users.get(username)
     if not user or "salt" not in user or "hash" not in user:
         raise HTTPException(status_code=401, detail="Invalid username or password.")
 
-    salt_bytes = bytes.fromhex(user["salt"])
-    dk = hashlib.scrypt(
-        password.encode("utf-8"),
-        salt=salt_bytes,
-        n=16384,
-        r=8,
-        p=1,
-        dklen=64
-    )
-    check_hash_hex = dk.hex()
-
-    if check_hash_hex != user["hash"]:
+    check_hash_hex = _hash_password(password, bytes.fromhex(user["salt"]))
+    stored_hash = user["hash"]
+    # Compared as bytes, in constant time: compare_digest refuses non-ASCII text,
+    # and a stored hash that is not text at all matches nothing.
+    if not isinstance(stored_hash, str) or not hmac.compare_digest(
+            check_hash_hex.encode("utf-8"), stored_hash.encode("utf-8", "surrogatepass")):
         raise HTTPException(status_code=401, detail="Invalid username or password.")
 
     session_id = secrets.token_hex(32)

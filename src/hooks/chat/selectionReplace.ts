@@ -43,10 +43,14 @@ import { clampSelectionRange } from './streamHandlers'
  *   store for it. The store keeps the chapter the server confirmed, the
  *   server's write arrives through its document event like any other
  *   tab's, and Editor.tsx's content sync then replaces the preview.
+ *
+ * Every run is a server run now, and the one production caller
+ * (useChatLLM's `previewSelection`) passes `silent: true`; the plain path
+ * remains for the tests of the replacement itself.
  */
 export const SILENT_PREVIEW_META = 'silentPreview'
 
-/** Was this transaction a preview the store must ignore? (Editor.tsx's onUpdate.) */
+/** Was this transaction a preview the store must ignore? (Editor.tsx's onUpdate, components/selectionPublisher.ts.) */
 export const isSilentPreview = (transaction: Transaction): boolean => transaction.getMeta(SILENT_PREVIEW_META) === true
 
 /**

@@ -40,6 +40,26 @@ del.diff-deletion img {
   opacity: 0.45;
 }
 
+/* A table row a pending change adds or removes (diffHtml's row markers). */
+.ProseMirror tr[data-diff-row="insert"] > td,
+.ProseMirror tr[data-diff-row="insert"] > th {
+  background-color: var(--diff-add-bg);
+}
+
+.ProseMirror tr[data-diff-row="delete"] > td,
+.ProseMirror tr[data-diff-row="delete"] > th {
+  background-color: var(--diff-remove-bg);
+}
+
+/* The bars above the chapter, one block (components/CanvasBanners): stacked
+   in order, never squeezed by the column. Pinned under page scroll in
+   responsive.css. */
+.canvas-banners {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+
 /* Bulk Diff Review Banner styling */
 .diff-review-banner {
   display: flex;

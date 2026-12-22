@@ -26,6 +26,36 @@ const devHttps = existsSync(certPath('dev-key.pem')) && existsSync(certPath('dev
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    rolldownOptions: {
+      output: {
+        // Problem: the whole app was ONE entry chunk (874 kB), so every
+        //   release changed its hash and a returning browser downloaded
+        //   React and the editor engine again although neither had changed.
+        // Root cause: without groups the bundler puts everything the entry
+        //   imports statically into the entry chunk.
+        // Fix: React and the editor stack get chunks of their own. They
+        //   import nothing from the app, so their hashes change only when
+        //   the packages do, and /assets/ is served immutable
+        //   (scripts/server_static.py). The higher priority keeps React out
+        //   of the editor chunk, which imports it.
+        codeSplitting: {
+          groups: [
+            {
+              name: 'react',
+              test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              priority: 2
+            },
+            {
+              name: 'editor',
+              test: /node_modules[\\/](@tiptap|prosemirror-[a-z]+|linkifyjs|@floating-ui|orderedmap|rope-sequence|w3c-keyname|fast-equals|use-sync-external-store)[\\/]/,
+              priority: 1
+            }
+          ]
+        }
+      }
+    }
+  },
   server: {
     host: true,
     port: 5173,

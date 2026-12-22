@@ -1,6 +1,6 @@
 import type { ReasoningEffort } from '../utils/reasoningEffort'
 import type { DocumentProtocol } from '../utils/protocolChoice'
-export type LLMProvider = 'openai' | 'gemini' | 'anthropic' | 'ollama' | 'runpod' | 'grok' | 'moonshot'
+export type LLMProvider = 'openai' | 'gemini' | 'anthropic' | 'ollama' | 'runpod' | 'grok' | 'moonshot' | 'fireworks'
 
 export interface GeminiSafetySetting {
   category: string
@@ -11,7 +11,6 @@ export interface ProviderConfig {
   apiKey: string
   model: string
   baseUrl: string
-  systemPrompt?: string
   geminiSafetySettings?: GeminiSafetySetting[]
   maxOutputTokens?: number
   /**
@@ -34,7 +33,7 @@ export interface ProviderConfig {
    * turn plus the corrective retries, the pre-loop behaviour.
    */
   agentTools?: boolean
-  /** Steps one turn may take; 0 = no limit. Absent = the provider default (agent/policy). */
+  /** Steps one turn may take; 0 = no limit. Absent = the provider default (utils/runDefaults defaultMaxSteps). */
   agentMaxSteps?: number
   /**
    * Hand the result of writes that all succeeded back to the model, which
@@ -44,7 +43,7 @@ export interface ProviderConfig {
   continueAfterWrites?: boolean
   /**
    * The model the polish pass uses (D9), same provider. Absent = the
-   * provider default (agent/polish defaultPolishModel).
+   * provider default (utils/runDefaults defaultPolishModel).
    */
   polishModel?: string
   /**
@@ -54,7 +53,8 @@ export interface ProviderConfig {
   runTokenBudget?: number
   /**
    * Hidden reasoning tokens in one step that wrote nothing, past which the
-   * step after next is told to act instead of think (agent/reminders).
+   * step after next is told to act instead of think (the server's
+   * wc_text/reminders.py).
    * Only where the provider reports reasoning tokens (grok). 0 or absent = off.
    */
   longReasoningReminderTokens?: number
@@ -70,7 +70,7 @@ export interface ProviderConfig {
    */
   toolChoice?: 'auto' | 'none'
   /**
-   * Document tools in OpenAI shape (see utils/documentTools). Present for any
+   * Document tools in OpenAI shape (the server's wc_text/document_tools.py). Present for any
    * provider that supports tool calling; adapters translate at the edge.
    * Absent on the markup protocol — the tags are the interface there.
    */
@@ -126,7 +126,7 @@ export interface LLMMessage {
   name?: string
   /**
    * Assistant only, Anthropic: the reasoning blocks this reply streamed, in
-   * order. Replayed BEFORE the text and tool_use blocks (server_generation.build_anthropic_request).
+   * order. Replayed BEFORE the text and tool_use blocks (wc_providers/anthropic.py build_anthropic_request).
    */
   thinking?: ThinkingBlock[]
   /**
@@ -154,9 +154,10 @@ export interface LLMMessage {
  *
  * WRAPPING THESE: spread the original first — `{ ...callbacks, onChunk: … }`.
  * Rebuilding the object field by field silently drops every optional callback,
- * which has already happened twice: `streamLLM`'s debug wrapper swallowed
- * onReasoning/onAttached, and the rejoin path swallowed onToolCallDelta, each
- * time producing a generation that streamed correctly and changed nothing.
+ * which has already happened twice: a debug wrapper `streamLLM` once had
+ * swallowed onReasoning/onAttached, and a rejoin path swallowed
+ * onToolCallDelta, each time producing a generation that streamed correctly
+ * and changed nothing.
  * The compiler cannot catch it — every field here except three is optional.
  */
 /** What a step cost. `reasoningTokens` only where the provider reports it (grok's Responses API). */
@@ -228,9 +229,6 @@ export interface SystemPromptTemplate {
   name: string
   content: string
 }
-
-/** The shipped model lists, from the provider registry (utils/providers). */
-export { PROVIDER_MODELS } from '../utils/providers'
 
 /** The Polish button's prompt (the server's wc_agent/polish.py applies it). */
 export interface PolishPrompt {

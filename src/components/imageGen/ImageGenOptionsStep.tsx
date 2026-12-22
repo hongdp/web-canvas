@@ -7,7 +7,6 @@
 
 import React from 'react'
 import { Settings2, ChevronDown, ChevronRight, RefreshCw, AlertCircle, Check, FileText } from 'lucide-react'
-import type { ImageGenProvider } from '../../services/imageGen'
 import {
   ASPECT_RATIOS,
   ALL_MODELS,
@@ -15,7 +14,7 @@ import {
   PROVIDER_FULL_LABELS,
 } from '../../services/imageGenModels'
 import type { AspectRatio } from '../../services/imageGenModels'
-import type { LLMProvider, ImageGenConfig } from '../../types/llm'
+import type { LLMProvider, ImageGenConfig, ImageGenProvider } from '../../types/llm'
 import { textareaStyle, sectionLabel, pillBtn, accentBtnStyle } from './ui'
 
 interface ImageGenOptionsStepProps {

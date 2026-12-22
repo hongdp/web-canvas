@@ -1,10 +1,12 @@
 """A book's reference files — a long reference .txt — stored beside its
 chapters and read by the agent (docs/features/attachments_and_web.md §1).
 
-Endpoints under /api/books/{book_id}/attachments; the loop reaches the same
-data through `list_attachments` / `attachment_paragraphs` (server runs) or the
-endpoints (tabs).
+Endpoints under /api/books/{book_id}/attachments: the tabs list, upload and
+remove (they never fetch an attachment's text; the .../text route has no
+caller in the frontend). The loop reads the same data through
+`list_attachments` / `attachment_paragraphs` (server runs).
 """
+import asyncio
 import json
 import os
 import secrets
@@ -221,7 +223,11 @@ async def upload_endpoint(request: Request, book_id: str, name: str = ""):
         raise HTTPException(status_code=413, detail=f"The file is larger than {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB.")
     if not raw.strip():
         raise HTTPException(status_code=400, detail="The file is empty.")
-    return {"attachment": store_attachment(username, safe_book_id, clean, raw)}
+    # Problem: decoding, splitting and storing a file of up to MAX_ATTACHMENT_BYTES ran on the event
+    #   loop and stalled every stream and every run's step dispatch for its duration.
+    # Root Cause: store_attachment is synchronous CPU and file work called from an async endpoint.
+    # Fix: it runs in a worker thread, as the run's own save does (a connection of its own per call).
+    return {"attachment": await asyncio.to_thread(store_attachment, username, safe_book_id, clean, raw)}
 
 
 @router.get("/api/books/{book_id}/attachments/{attachment_id}/text")

@@ -52,6 +52,11 @@ def describe_diagnostics(diagnostics: Any) -> str:
     return f"{kind}" + (f" (≈{missed} input tokens after the divergence)" if isinstance(missed, int) else "")
 
 
+#: The stop reasons of a reply that ended as the model meant it to; any other is recorded on the job.
+NORMAL_STOP_REASONS = frozenset({"end_turn", "tool_use", "stop_sequence"})
+#: Recorded when the stream closed without a stop reason (no message_delta carried one).
+MISSING_STOP_REASON = "missing"
+
 #: Tokens added to max_tokens for an adaptive-thinking model's reasoning (see build_anthropic_request).
 ADAPTIVE_THINKING_HEADROOM = 32768
 #: The smallest output ceiling among the adaptive-thinking models (Sonnet 4.6+ / 5.x: 64k).
@@ -85,10 +90,9 @@ def build_anthropic_request(
     non_system = [m for m in messages if m.get("role") != "system"]
 
     anthropic_messages: List[Dict[str, Any]] = []
-    # source_index[i]: the anthropic_messages entry non_system[i] landed in
-    # (`sourceIndex` in src/services/providerMessages.ts). Merging tool results
-    # breaks the old one-to-one indexing, and the cache breakpoint loop below
-    # has to find the message the hint was set on.
+    # source_index[i]: the anthropic_messages entry non_system[i] landed in.
+    # Merging tool results breaks the one-to-one indexing, and the cache
+    # breakpoint loop below has to find the message the hint was set on.
     source_index: List[int] = []
     previous_was_tool = False
     for message in non_system:
@@ -274,8 +278,8 @@ async def _stream_anthropic(
     output_tokens = 0
     cached_prompt_tokens = 0
     cache_write_tokens = 0
-    # Reasoning blocks being assembled, by content-block index (streamAnthropic's
-    # `openThinking`): thinking_delta text plus the signature_delta that comes
+    # Reasoning blocks being assembled, by content-block index:
+    # thinking_delta text plus the signature_delta that comes
     # just before content_block_stop. redacted_thinking arrives whole in its
     # start event. Published once complete, never half-built.
     open_thinking: Dict[int, Dict[str, Any]] = {}
@@ -310,8 +314,8 @@ async def _stream_anthropic(
                     else:
                         line = describe_diagnostics(started.get("diagnostics"))
                         (logger.warning if "_changed" in line else logger.info)("Job %s cache diagnostics: %s", job.job_id, line)
-            # Tool calls are keyed by the event's content-block index, as
-            # streamAnthropic does (`json.index ?? 0`): a text block before
+            # Tool calls are keyed by the event's content-block index
+            # (0 when the event names none): a text block before
             # the call makes it index 1, and that is fine — it is a key.
             block_index = parsed.get("index")
             if block_index is None:
@@ -370,12 +374,25 @@ async def _stream_anthropic(
                 raise ProviderError(f"Anthropic stream error: {err.get('type') or 'error'}: {err.get('message') or ''}",
                                     transient=err.get("type") in ("overloaded_error", "api_error"))
 
-    if stop_reason == "max_tokens":
-        # The run sees an unclosed write and redoes it in parts; the log says why.
-        logger.info("Job %s stopped at max_tokens (%s) after %d output tokens", job.job_id, body.get("max_tokens"), output_tokens)
+    # Problem: a reply that stopped after a few dozen tokens, mid document block, finished as "done";
+    #   the log said only "output N chars", and the run executed the half reply as if complete.
+    # Root Cause: the stop reason was logged for max_tokens only, and a refusal raised only when it
+    #   came with no output at all; one that arrived after some text or a tool call fell through as a
+    #   normal end.
+    # Fix: every stop reason that is not a normal end (NORMAL_STOP_REASONS) is recorded on the job —
+    #   logged with how much had streamed, on the summary line and in the step journal — and a refusal
+    #   after output fails the job as kind "refusal": never re-sent, and a server run pauses on it
+    #   with nothing of the reply applied (server_runs.RunEngine._step).
+    if stop_reason not in NORMAL_STOP_REASONS:
+        # max_tokens: the run sees an unclosed write and redoes it in parts; the log says why.
+        detail = f"max_tokens {body.get('max_tokens')}, {output_tokens} output tokens" if stop_reason == "max_tokens" else f"{output_tokens} output tokens"
+        job.note_stop_reason(stop_reason or MISSING_STOP_REASON, detail)
     # A refusal is a 200 with no answer: say so, or the turn ends in silence.
     if stop_reason == "refusal" and job.length == 0 and not job.tool_calls:
         raise ProviderError("Anthropic declined to answer this request (stop_reason: refusal).")
+    if stop_reason == "refusal":
+        raise ProviderError(f"Anthropic ended the reply partway (stop_reason: refusal) after {job.length} characters"
+                            f"{f' and {len(job.tool_calls)} tool call(s)' if job.tool_calls else ''}.", kind="refusal")
 
     if input_tokens > 0 or output_tokens > 0:
         return {

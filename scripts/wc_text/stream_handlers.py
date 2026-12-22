@@ -1,4 +1,5 @@
-"""Port of src/hooks/chat/streamHandlers.ts (the pure parts) and the run's fixed notes."""
+"""The streaming splitter and bubble notices (mirroring src/hooks/chat/streamHandlers.ts), and the run's fixed notes
+and completion warnings (Python-owned)."""
 import re
 from typing import Dict, Optional
 
@@ -8,6 +9,19 @@ from .text import chapter_attribute, new_chapter_attribute, strip_doc_status
 ASSISTANT_PLACEHOLDER = "Thinking..."
 INTERRUPTED_NOTICE = "⚠️ Interrupted before the model replied (the page reloaded). Send again to retry."
 RECONNECT_FAILED_NOTICE = "⚠️ Could not reconnect to this generation — it may still be running on the server. Reload the page to try again."
+# The run notes below (MAX_NO_ACTION_RETRIES, NO_ACTION_RETRY_INSTRUCTION,
+# STEP_LIMIT_NOTE, build_completion_warnings) are Python-owned since
+# 2026-12-03: their TypeScript went (the tab never ran it), and
+# scripts/parity/fixtures/run_notes.json is their golden file. The three
+# notices above and split_streaming_response still mirror
+# src/hooks/chat/streamHandlers.ts.
+#
+# Recovery rounds per turn when the model answers a write request without any
+# action tag (nothing reaches the document). Measured against grok-4.5 on a
+# real chapter-rewrite request (n=8, 2026-07-25): 0 retries → 2/8 turns
+# produced content, 1 → 4/8, 2 → 7/8, 3 → 8/8. Failures are independent
+# re-rolls, not a stuck state, and a failed round costs ~25 output tokens, so
+# three is the point where the curve flattens.
 MAX_NO_ACTION_RETRIES = 3
 NO_ACTION_RETRY_INSTRUCTION = """Your previous reply did not follow the output protocol, so NOTHING reached the document — the user saw only your message.
 
@@ -16,7 +30,7 @@ Redo this turn. Exactly one of these two shapes is acceptable:
 - You are NOT changing the document: answer normally, say what you need from the user, and end with <doc_status>unchanged</doc_status>. This is a perfectly good answer — but you may not say or imply that you edited anything.
 
 The <doc_status> line is required either way, and it must match what you actually emitted."""
-# src/agent/run.ts STEP_LIMIT_NOTE
+# Sent with the final step when the budget, not the model, ends the run: the user message wc_agent/run.py adds ahead of a run's last step.
 STEP_LIMIT_NOTE = "This turn has used its step budget. Do not call any more tools: answer the user now with what you have, and say what is left undone."
 
 _MARKUP_START_RE = re.compile(r"<edits?\b|<{5,}\s*SEARCH|<canvas\b|<selection_replace>", re.I)
@@ -81,6 +95,10 @@ def split_streaming_response(raw: str) -> Dict:
     return out
 
 
+# Assemble the user-facing warning suffix appended to the assistant bubble
+# after a completed turn. Order is deliberate: destructive-replacement guards
+# first, then skipped edits, then the exhausted no-action retries, then the
+# informational image-restore note.
 def build_completion_warnings(params: Dict) -> str:
     canvas_issue = params.get("canvasIssue")
     edit_failed = params.get("editFailedCount") or 0
@@ -91,17 +109,30 @@ def build_completion_warnings(params: Dict) -> str:
     stray = params.get("strayMarkup") or 0
     reinserted = params.get("reinsertedImages") or 0
 
-    note = ("\n\n⚠️ The response was cut off before the document update finished, so no changes were applied (your document is unchanged). Please retry — for long documents, try editing a smaller selection at a time."
-            if canvas_issue == "truncated" else
-            "\n\n⚠️ The response abbreviated unchanged parts of the document, so applying it would have deleted content. No changes were applied. Please retry — for long documents, try editing a smaller selection at a time."
-            if canvas_issue == "elided" else "")
+    # Problem: once the turn had written something (an earlier step, or another chapter in the same
+    #   reply), the cut-off note still said no changes were applied and the document was unchanged.
+    # Fix: with `canvasIssueAfterWrites` (wc_agent/run.py) the note says only that this change was
+    #   left out and that the turn's other changes were kept.
+    if params.get("canvasIssueAfterWrites") and canvas_issue in ("truncated", "elided"):
+        note = ("\n\n⚠️ The response was cut off before its last document update finished, so that change was not applied; the other changes of this turn were kept. Please retry — for long documents, try editing a smaller selection at a time."
+                if canvas_issue == "truncated" else
+                "\n\n⚠️ The response abbreviated unchanged parts of the document in its last update, so applying it would have deleted content and it was not applied; the other changes of this turn were kept. Please retry — for long documents, try editing a smaller selection at a time.")
+    else:
+        note = ("\n\n⚠️ The response was cut off before the document update finished, so no changes were applied (your document is unchanged). Please retry — for long documents, try editing a smaller selection at a time."
+                if canvas_issue == "truncated" else
+                "\n\n⚠️ The response abbreviated unchanged parts of the document, so applying it would have deleted content. No changes were applied. Please retry — for long documents, try editing a smaller selection at a time."
+                if canvas_issue == "elided" else "")
     if edit_failed > 0:
         note += (f"\n\n⚠️ {edit_failed} suggested change{'s' if edit_failed > 1 else ''} could not be located in the current document and "
                  f"{'were' if edit_failed > 1 else 'was'} skipped. The text to change may have moved or differ from what was matched.")
+    # Markup that no channel took is never shown raw; say it existed. Not when a
+    # louder note already explains that the reply's update failed as a whole.
     if stray > 0 and not exhausted and not unretriable:
         many = stray > 1
         note += (f"\n\n⚠️ This reply also contained {stray} document change{'s' if many else ''} that could not be applied alongside the main one, so "
                  f"{'they were' if many else 'it was'} left out of this message. Ask again if {'they matter' if many else 'it matters'}.")
+    # The recovery round also came back without tags: say so instead of letting
+    # a claim of having written stand over an unchanged document.
     if exhausted:
         note += (f"\n\n⚠️ The model never produced a valid document update or a clear \"no change\" declaration (retried {MAX_NO_ACTION_RETRIES} times), "
                  "so your document is unchanged. Ask again — naming the chapter or section usually helps.")

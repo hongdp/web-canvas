@@ -11,6 +11,18 @@ html, body, #root {
   overflow: hidden;
 }
 
+/* Problem: Mobile browsers allow pinch-zoom and double-tap zoom on the workspace,
+     disrupting touch editing and leaving toolbars/chat misaligned.
+   Root Cause: Default touch-action permits pinch-zoom and double-tap zoom.
+   Fix: Restrict touch gestures to single-finger scrolling (pan-x pan-y) and
+     disable automatic orientation text scaling while keeping child
+     touch-action: none drag handles intact. */
+html, body {
+  touch-action: pan-x pan-y;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
 body {
   font-family: var(--font-ui);
   background-color: var(--bg-primary);

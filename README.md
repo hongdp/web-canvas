@@ -10,7 +10,7 @@
 [![CI](https://github.com/hongdp/web-canvas/actions/workflows/ci.yml/badge.svg)](https://github.com/hongdp/web-canvas/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab.svg)](#install-from-a-release)
-[![Claude · OpenAI · Gemini · Grok · Kimi · local](https://img.shields.io/badge/models-Claude%20%7C%20OpenAI%20%7C%20Gemini%20%7C%20Grok%20%7C%20Kimi%20%7C%20local-6c47ff.svg)](#supported-models)
+[![Claude · OpenAI · Gemini · Grok · Kimi · Fireworks · local](https://img.shields.io/badge/models-Claude%20%7C%20OpenAI%20%7C%20Gemini%20%7C%20Grok%20%7C%20Kimi%20%7C%20Fireworks%20%7C%20local-6c47ff.svg)](#supported-models)
 
 [Install](#install-from-a-release) · [How it works](#how-it-works) · [Features](#features) · [Develop](#develop-from-source) · [Docs](#documentation)
 
@@ -43,8 +43,8 @@ long-form work — multi-chapter novels, documentation, anything with structure:
 A release archive contains the built app, so it needs **Python 3.10+** only.
 
 ```bash
-curl -LO https://github.com/hongdp/web-canvas/releases/download/v1.4.0/web_canvas-1.4.0.tar.gz
-tar xzf web_canvas-1.4.0.tar.gz && cd web_canvas-1.4.0
+curl -LO https://github.com/hongdp/web-canvas/releases/download/v1.5.0/web_canvas-1.5.0.tar.gz
+tar xzf web_canvas-1.5.0.tar.gz && cd web_canvas-1.5.0
 python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
 python3 scripts/api_server.py --serve-dist --port 8080 --storage-dir ./storage
 ```
@@ -106,6 +106,7 @@ no Python, no administrator rights. See [On Windows](#on-windows).
 | **Google Gemini** | Gemini 3.x with thinking levels; thoughts streamed as reasoning |
 | **xAI Grok** | Responses API with encrypted reasoning replayed; repetition checks |
 | **Moonshot Kimi** | kimi-k3 (1M context, effort low/high/max) and the K2 line; reasoning carried through tool-calling loops; `.ai` and `.cn` hosts |
+| **Fireworks AI** | The serverless catalog (GLM, Kimi, DeepSeek, Qwen, …) and your own on-demand deployments, listed together; a deployment scaled to zero is woken by the first request, which waits for it |
 | **Local / rented** | Any OpenAI-compatible server: Ollama, llama.cpp, a RunPod pod |
 
 Model lists come from your key; reasoning effort is set per model, in the app.
@@ -116,8 +117,8 @@ Generation always runs on the server, never from the browser.
 1. Download `web_canvas-<version>.tar.gz` and its `.sha256` from
    [Releases](https://github.com/hongdp/web-canvas/releases):
    ```bash
-   sha256sum -c web_canvas-1.4.0.tar.gz.sha256
-   tar xzf web_canvas-1.4.0.tar.gz && cd web_canvas-1.4.0
+   sha256sum -c web_canvas-1.5.0.tar.gz.sha256
+   tar xzf web_canvas-1.5.0.tar.gz && cd web_canvas-1.5.0
    ```
 2. Install the server's dependencies (a virtual environment is recommended):
    ```bash
@@ -183,7 +184,7 @@ directory; keep it on a local disk, not a network mount.
 
 ## Develop from source
 
-Needs **Node.js 20+** and **Python 3.10+**.
+Needs **Node.js 20.19+ or 22.12+** and **Python 3.10+**.
 
 ```bash
 git clone https://github.com/hongdp/web-canvas.git
@@ -194,9 +195,11 @@ cp .env.example .env                    # optional defaults (see below)
 npm run dev                             # API on :3000 + Vite on :5173 (proxying /api)
 ```
 
-`npm run dev -- --storage-dir /path/to/storage --host` uses another storage
-directory and listens on the network. The dev server uses HTTPS when
-`certs/dev-cert.pem` and `certs/dev-key.pem` exist, plain HTTP otherwise.
+`npm run dev -- --storage-dir /path/to/storage` uses another storage
+directory. The dev server listens on the network by default;
+`npm run dev -- --host 127.0.0.1` (or `./start.sh --no-host`) keeps it to
+this machine. It uses HTTPS when `certs/dev-cert.pem` and
+`certs/dev-key.pem` exist, plain HTTP otherwise.
 
 `.env` holds optional defaults for a new user's settings (`VITE_*_MODEL`,
 `VITE_*_BASE_URL`, `VITE_STORAGE_DIR`). A `VITE_*_API_KEY` there is built into

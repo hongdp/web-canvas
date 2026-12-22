@@ -1,12 +1,15 @@
-import type { ChangeEvent } from 'react'
+import { memo, type ChangeEvent } from 'react'
 import { Sun, Moon, Sparkles, Settings, Menu, LogOut } from 'lucide-react'
+import { useShallow } from 'zustand/react/shallow'
 import { useAppStore } from '../store/useAppStore'
 import { PROVIDERS, PROVIDER_IDS, modelsFor } from '../utils/providers'
 import type { LLMProvider } from '../store/useAppStore'
 import { useTranslation } from '../i18n'
+import type { LayoutMode } from '../utils/layoutMode'
+import { handleExplicitModelSwitch, handleExplicitProviderSwitch } from '../hooks/usePlugins'
 
 interface AppHeaderProps {
-  layoutMode: 'desktop' | 'portrait' | 'landscape' | 'tablet-square'
+  layoutMode: LayoutMode
   onOpenSettings: () => void
 }
 
@@ -16,7 +19,7 @@ interface AppHeaderProps {
  * Extracted from App.tsx unchanged (same DOM/classes); all state comes from
  * the store, only layout mode and the settings opener are passed down.
  */
-export function AppHeader({ layoutMode, onOpenSettings }: AppHeaderProps) {
+function AppHeaderImpl({ layoutMode, onOpenSettings }: AppHeaderProps) {
   const { t } = useTranslation()
   const {
     theme,
@@ -35,7 +38,24 @@ export function AppHeader({ layoutMode, onOpenSettings }: AppHeaderProps) {
     setActiveSystemPromptId,
     user,
     logout
-  } = useAppStore()
+  } = useAppStore(useShallow(s => ({
+    theme: s.theme,
+    setTheme: s.setTheme,
+    language: s.language,
+    setLanguage: s.setLanguage,
+    isSidebarOpen: s.isSidebarOpen,
+    toggleSidebar: s.toggleSidebar,
+    activeProvider: s.activeProvider,
+    setProvider: s.setProvider,
+    providerConfigs: s.providerConfigs,
+    updateProviderConfig: s.updateProviderConfig,
+    availableModels: s.availableModels,
+    customSystemPrompts: s.customSystemPrompts,
+    activeSystemPromptId: s.activeSystemPromptId,
+    setActiveSystemPromptId: s.setActiveSystemPromptId,
+    user: s.user,
+    logout: s.logout,
+  })))
 
   const activeConfig = providerConfigs[activeProvider]
 
@@ -45,7 +65,9 @@ export function AppHeader({ layoutMode, onOpenSettings }: AppHeaderProps) {
   }
 
   const handleModelChange = (e: ChangeEvent<HTMLSelectElement>) => {
-    updateProviderConfig(activeProvider, { model: e.target.value })
+    const nextModel = e.target.value
+    updateProviderConfig(activeProvider, { model: nextModel })
+    void handleExplicitModelSwitch(activeProvider, activeConfig.baseUrl, nextModel)
   }
 
   // Discovered lists (the key's own, or what a local endpoint serves) beat the shipped one.
@@ -81,7 +103,12 @@ export function AppHeader({ layoutMode, onOpenSettings }: AppHeaderProps) {
           <select
             className="select-styled"
             value={activeProvider}
-            onChange={(e) => setProvider(e.target.value as LLMProvider)}
+            onChange={(e) => {
+              const prev = activeProvider
+              const next = e.target.value as LLMProvider
+              setProvider(next)
+              void handleExplicitProviderSwitch(prev, next)
+            }}
             title="Select LLM Provider"
           >
             {PROVIDER_IDS.map(id => <option key={id} value={id}>{PROVIDERS[id].label}</option>)}
@@ -183,3 +210,7 @@ export function AppHeader({ layoutMode, onOpenSettings }: AppHeaderProps) {
     </header>
   )
 }
+
+// memo() around a named declaration, not an inline function: the react-hooks
+// lint rules do not look inside a component written as memo(function …).
+export const AppHeader = memo(AppHeaderImpl)

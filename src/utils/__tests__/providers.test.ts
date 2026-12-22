@@ -3,7 +3,7 @@ import { PROVIDERS, PROVIDER_IDS, PROVIDER_MODELS, DEFAULT_CONFIGS, isProviderId
 
 describe('the provider registry', () => {
   it('has one row per provider, in the order the UI lists them', () => {
-    expect(PROVIDER_IDS).toEqual(['gemini', 'openai', 'anthropic', 'ollama', 'runpod', 'grok', 'moonshot'])
+    expect(PROVIDER_IDS).toEqual(['gemini', 'openai', 'anthropic', 'ollama', 'runpod', 'grok', 'moonshot', 'fireworks'])
     for (const id of PROVIDER_IDS) expect(PROVIDERS[id].id).toBe(id)
   })
 
@@ -15,6 +15,7 @@ describe('the provider registry', () => {
       expect(DEFAULT_CONFIGS[id]).toBe(PROVIDERS[id].defaults)
     }
     expect(DEFAULT_CONFIGS.moonshot.maxOutputTokens).toBe(32768)
+    expect(DEFAULT_CONFIGS.fireworks.baseUrl).toBe('https://api.fireworks.ai/inference/v1')
   })
 
   it('offers the discovered list when there is one, else the shipped one', () => {
@@ -25,6 +26,7 @@ describe('the provider registry', () => {
 
   it('names providers for the chat and recognises ids', () => {
     expect(providerDisplayName('moonshot')).toBe('Kimi')
+    expect(providerDisplayName('fireworks')).toBe('Fireworks')
     expect(providerDisplayName('grok')).toBe('Grok')
     expect(providerDisplayName('openai')).toBe('OpenAI')
     expect(providerDisplayName('nope')).toBe('Nope')
@@ -34,10 +36,12 @@ describe('the provider registry', () => {
   })
 
   it('points each hosted provider at its own host for model discovery', () => {
-    const hosts = (id: 'openai' | 'moonshot' | 'gemini') => { const d = PROVIDERS[id].discovery; return d.kind === 'official' ? d.hosts : null }
+    const hosts = (id: 'openai' | 'moonshot' | 'gemini' | 'fireworks') => { const d = PROVIDERS[id].discovery; return d.kind === 'official' ? d.hosts : null }
     expect(hosts('openai')?.test('https://api.openai.com/v1/')).toBe(true)
     expect(hosts('openai')?.test('http://localhost:8080/v1/')).toBe(false)
     expect(hosts('moonshot')?.test('https://api.moonshot.cn/v1/')).toBe(true)
     expect(hosts('gemini')?.test('https://generativelanguage.googleapis.com/v1beta/')).toBe(true)
+    expect(hosts('fireworks')?.test('https://api.fireworks.ai/inference/v1/')).toBe(true)
+    expect(hosts('fireworks')?.test('https://llm.example.com/v1/')).toBe(false)
   })
 })

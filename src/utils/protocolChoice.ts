@@ -40,9 +40,11 @@ const COARSE_TOOL_STREAMING = new Set(['grok', 'gemini'])
 /**
  * Providers whose models are too small to follow a private tag format, and
  * which do stream tool arguments finely (205 deltas measured on llama.cpp
- * behind the ollama setting).
+ * behind the ollama setting). Fireworks serves open-weight models — the same
+ * families, and an uploaded local model — and streams tool arguments in
+ * fragments (measured 2026-12-01).
  */
-const NEEDS_TOOLS = new Set(['ollama', 'runpod'])
+const NEEDS_TOOLS = new Set(['ollama', 'runpod', 'fireworks'])
 
 export function resolveDocumentProtocol(
   provider: string,

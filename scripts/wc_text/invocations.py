@@ -1,9 +1,9 @@
-"""Port of src/agent/invocations.ts — one step's output as tool invocations."""
+"""One step's output as tool invocations (Python-owned; formerly src/agent/invocations.ts)."""
 import json
 import re
 from typing import Any, Callable, Dict, List, Optional
 
-from .jsstr import JS_WS, js_trim
+from .jsstr import JS_WS, JS_WS_CLASS
 from .text import parse_assistant_response, strip_stray_document_markup
 
 
@@ -29,8 +29,12 @@ def _markup_invocations(parsed: Dict[str, Any], step: int) -> List[Dict[str, Any
         return inv
 
     kind = parsed["kind"]
+    # A selection rewrite the reply never closed is cut off: refused like a cut-off canvas
+    # (`unclosed`), and the writes to the same chapter that came with it are held back
+    # with it (`besideCutOff`): they were written to go with the whole rewrite.
+    cut_off = kind == "selection" and not parsed.get("selectionClosed", True)
     if kind == "selection":
-        out.append(make("replace_selection", {"html": parsed["selectionText"]}))
+        out.append(make("replace_selection", {"html": parsed["selectionText"]}, cut_off))
     if kind == "canvas":
         args: Dict[str, Any] = {"html": parsed["canvasText"]}
         if parsed.get("canvasNewChapter"):
@@ -41,6 +45,8 @@ def _markup_invocations(parsed: Dict[str, Any], step: int) -> List[Dict[str, Any
     if kind in ("selection", "edits"):
         for args in _edits_by_chapter(parsed["editBlocks"]):
             out.append(make("edit_document", args))
+            if cut_off:
+                out[-1]["besideCutOff"] = True
     for extra in parsed["extraCanvases"]:
         args = {"html": extra["text"]}
         if extra.get("newChapter"):
@@ -48,16 +54,18 @@ def _markup_invocations(parsed: Dict[str, Any], step: int) -> List[Dict[str, Any
         elif extra.get("chapter"):
             args["chapter"] = extra["chapter"]
         out.append(make("update_document", args, not extra["closed"]))
+        if cut_off:
+            out[-1]["besideCutOff"] = True
     return out
 
 
-_WS = "[" + "".join("\\" + c if c in "\\]^-" else c for c in JS_WS) + "]"
+_WS = JS_WS_CLASS
 _PLAN_DONE_RE = re.compile(r"<(?:canvas|edit)\b[^>]*?\bplan_done" + _WS + r"*=" + _WS + r"*(?:\"([^\"]*)\"|'([^']*)')", re.I)
 _ID_SPLIT_RE = re.compile(r"[,，" + JS_WS + r"]+")
 
 
 def plan_done_attributes(text: str) -> List[str]:
-    """Port of planDoneAttributes: the plan item ids on the reply's <canvas>/<edit> tags (`plan_done="a,b"`)."""
+    """The plan item ids on the reply's <canvas>/<edit> tags (`plan_done="a,b"`)."""
     ids: List[str] = []
     for m in _PLAN_DONE_RE.finditer(text):
         for item in _ID_SPLIT_RE.split(m.group(1) if m.group(1) is not None else (m.group(2) or "")):
@@ -111,6 +119,3 @@ def arguments_text_of(inv: Dict[str, Any]) -> str:
     if inv.get("argumentsText") is not None:
         return inv["argumentsText"]
     return json.dumps(inv.get("args") or {}, ensure_ascii=False, separators=(",", ":"))
-
-
-__all__ = ["collect_step", "plan_writes", "arguments_text_of", "js_trim"]

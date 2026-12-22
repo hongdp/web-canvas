@@ -8,8 +8,17 @@ plain sibling imports work — the pytest flow does the same via sys.path.append
 - server_db        — SQLite path/pragmas, get_db, init_db (schema migrations)
 - server_content   — document/version content-file save/load/delete
 - server_auth      — sessions, CSRF middleware, /api/auth/* endpoints
-- server_generation — resumable LLM generation jobs, /api/generate/*
-- server_runs       — server-side agent runs, /api/books/{id}/runs*
+- server_documents — revision-checked chapter writes shared with the run engine
+- server_events    — the per-book event hub behind /api/books/{id}/events
+- server_generation — resumable LLM generation jobs, /api/generate/*, /api/models
+- server_runs       — server-side agent runs, /api/books/{id}/runs* (the run's
+                      row in server_run_store, its ports in server_run_ports,
+                      its request assembled by server_context)
+- server_attachments — a book's reference files, /api/books/{id}/attachments*
+- server_web       — the agent's headless browser, /api/web/paste-images
+                     (images in server_images, page reading in server_web_pages)
+- server_plugins   — optional loopback HTTP model lifecycle & control plugins (/api/plugins*)
+- server_static    — --serve-dist: the built frontend from this process
 - server_migration — one-time legacy state_*.json migration
 
 Note for tests: patch state on the module that OWNS it (server_db.DB_PATH,
@@ -17,13 +26,12 @@ server_auth.SESSIONS_FILE) — patching an alias
 re-exported here would not affect the executing code.
 """
 
-import os
 import sys
 import json
 import logging
 import sqlite3
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,25 +43,27 @@ import server_static
 import server_generation
 import server_events
 import server_runs
+import server_run_store
 import server_documents
 import server_attachments
 import server_web
+import server_plugins
 from server_config import sanitize_id
 from server_db import (get_db, init_db, record_last_active_book, clear_last_active_book, upsert_user_settings, upsert_book_preferences,
                        apply_book_preferences)
 from server_auth import get_authenticated_username
 from server_content import (
-    _get_content_dir,
     save_document_content,
     load_document_content,
     delete_document_content,
     save_version_content,
     load_version_content,
+    delete_version_content,
     delete_book_content_dir,
 )
 from server_migration import migrate_legacy_files
 
-# Initialize FastAPI app
+# ── Message rows ──────────────────────────────────────────────────────────────
 
 def _agent_json(msg):
     """An agentic turn's record (AgentTurnRecord), serialized for the messages
@@ -91,6 +101,72 @@ def _reasoning_items_field(row):
     return {"reasoningItems": items} if isinstance(items, list) and items else {}
 
 
+# Every column of the messages table, in the order _message_row fills them.
+_MESSAGE_COLUMNS = ("id, username, book_id, role, content, timestamp, "
+                    "thinking, model, input_tokens, output_tokens, cache_hit_tokens, sort_order, agent, reasoning_items")
+
+
+def _message_row(msg, idx, username, book_id, now):
+    """A chat message as its messages-table row (_MESSAGE_COLUMNS order); `idx` is its place in the conversation."""
+    return (
+        msg.get("id", f"msg-{int(datetime.now().timestamp() * 1000)}-{idx}"),
+        username, book_id,
+        msg.get("role", "assistant"),
+        msg.get("content", ""),
+        msg.get("timestamp", now),
+        msg.get("thinking"),
+        msg.get("model"),
+        msg.get("inputTokens"),
+        msg.get("outputTokens"),
+        msg.get("cacheHitTokens"),
+        idx,
+        _agent_json(msg),
+        _reasoning_items_json(msg),
+    )
+
+
+def _insert_message_rows(conn, rows):
+    conn.executemany(f"INSERT INTO messages ({_MESSAGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+
+
+def _insert_messages(conn, username, book_id, messages, now):
+    """Add a conversation's messages, in order, inside the caller's transaction."""
+    _insert_message_rows(conn, [_message_row(msg, idx, username, book_id, now) for idx, msg in enumerate(messages)])
+
+
+def _replace_messages(conn, username, book_id, messages, now):
+    """Make the book's stored conversation exactly `messages`, inside the caller's transaction.
+
+    Problem: every debounced book save carries the whole conversation, and each
+      one deleted and re-inserted every message row (agent records and
+      encrypted reasoning included) — tens of milliseconds on the event loop
+      for a long conversation, on a save that usually changed no message.
+    Root Cause: the save replaced the rows without looking at what was stored.
+    Fix: read the stored rows first and leave them alone when they already are
+      what the save would write. The comparison covers every column of the
+      table, so anything else (a changed, added, removed or reordered message,
+      a generated id or timestamp, a value SQLite stores differently) falls
+      through to the full replace; the table ends up the same either way.
+    """
+    rows = [_message_row(msg, idx, username, book_id, now) for idx, msg in enumerate(messages)]
+    stored = conn.execute(
+        f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE username = ? AND book_id = ? ORDER BY sort_order",
+        (username, book_id)
+    ).fetchall()
+    if [tuple(r) for r in stored] == rows:
+        return
+    conn.execute("DELETE FROM messages WHERE username = ? AND book_id = ?", (username, book_id))
+    _insert_message_rows(conn, rows)
+
+
+async def _json_body(request: Request):
+    """The request's JSON body; anything unparseable is a 400."""
+    try:
+        return await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body.")
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     """Runs that were running or queued when the process died continue."""
@@ -98,6 +174,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
+# Initialize FastAPI app
 app = FastAPI(title="Web Canvas Backend API", version="2.0.0", lifespan=_lifespan)
 
 # CORS middleware configuration
@@ -124,10 +201,11 @@ server_attachments.ensure_tables()
 app.include_router(server_runs.router)
 app.include_router(server_attachments.router)
 app.include_router(server_web.router)
+app.include_router(server_plugins.router)
 
 
 # ============================================================
-# NEW BOOK/DOCUMENT API (SQLite + Content Files)
+# BOOK/DOCUMENT API (SQLite + Content Files)
 # ============================================================
 
 # ── List Books ─────────────────────────────────────────────────────────────────
@@ -148,14 +226,11 @@ async def list_books(request: Request):
 @app.post("/api/books")
 async def create_book(request: Request):
     username = get_authenticated_username(request)
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON body.")
+    body = await _json_body(request)
 
     book_id = sanitize_id(body.get("id", f"book-{int(datetime.now().timestamp() * 1000)}"), "bookId")
     title = body.get("title", "New Book")
-    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    now = server_documents.now_iso()
 
     conn = get_db()
     try:
@@ -196,28 +271,7 @@ async def create_book(request: Request):
         upsert_book_preferences(conn, username, book_id, body)
 
         # Save initial messages
-        messages = body.get("messages", [])
-        for idx, msg in enumerate(messages):
-            msg_id = msg.get("id", f"msg-{int(datetime.now().timestamp() * 1000)}-{idx}")
-            conn.execute(
-                """INSERT INTO messages (id, username, book_id, role, content, timestamp,
-                   thinking, model, input_tokens, output_tokens, cache_hit_tokens, sort_order, agent, reasoning_items)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    msg_id, username, book_id,
-                    msg.get("role", "assistant"),
-                    msg.get("content", ""),
-                    msg.get("timestamp", now),
-                    msg.get("thinking"),
-                    msg.get("model"),
-                    msg.get("inputTokens"),
-                    msg.get("outputTokens"),
-                    msg.get("cacheHitTokens"),
-                    idx,
-                    _agent_json(msg),
-                    _reasoning_items_json(msg)
-                )
-            )
+        _insert_messages(conn, username, book_id, body.get("messages", []), now)
 
         conn.commit()
         return {"success": True, "id": book_id}
@@ -345,12 +399,10 @@ async def update_book(request: Request, book_id: str):
     username = get_authenticated_username(request)
     safe_book_id = sanitize_id(book_id, "bookId")
 
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON body.")
+    body = await _json_body(request)
 
-    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    now = server_documents.now_iso()
+    saved_message_ids = None
     conn = get_db()
     try:
         # Ensure book exists
@@ -387,33 +439,14 @@ async def update_book(request: Request, book_id: str):
         upsert_user_settings(conn, username, body)
         upsert_book_preferences(conn, username, safe_book_id, body)
 
-        # Update messages if provided (full replace)
+        # Update messages if provided (the stored conversation becomes exactly this one)
         if "messages" in body:
-            conn.execute(
-                "DELETE FROM messages WHERE username = ? AND book_id = ?",
-                (username, safe_book_id)
-            )
-            for idx, msg in enumerate(body["messages"]):
-                msg_id = msg.get("id", f"msg-{int(datetime.now().timestamp() * 1000)}-{idx}")
-                conn.execute(
-                    """INSERT INTO messages (id, username, book_id, role, content, timestamp,
-                       thinking, model, input_tokens, output_tokens, cache_hit_tokens, sort_order, agent, reasoning_items)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        msg_id, username, safe_book_id,
-                        msg.get("role", "assistant"),
-                        msg.get("content", ""),
-                        msg.get("timestamp", now),
-                        msg.get("thinking"),
-                        msg.get("model"),
-                        msg.get("inputTokens"),
-                        msg.get("outputTokens"),
-                        msg.get("cacheHitTokens"),
-                        idx,
-                        _agent_json(msg),
-                    _reasoning_items_json(msg)
-                    )
-                )
+            _replace_messages(conn, username, safe_book_id, body["messages"], now)
+            if isinstance(body["messages"], list):
+                saved_message_ids = {
+                    m["id"] for m in body["messages"]
+                    if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]
+                }
 
         # Update document ordering if provided
         if "documentOrder" in body:
@@ -426,13 +459,19 @@ async def update_book(request: Request, book_id: str):
                 )
 
         conn.commit()
-        # Return the server-side timestamp so the client can tell ITS OWN write
-        # apart from another device's. Comparing a server timestamp against
-        # the client clock is unreliable — devices drift by minutes — and a
-        # false "someone else changed this" verdict forces a full reload.
-        return {"success": True, "updatedAt": now}
     finally:
         conn.close()
+
+    # After committing, finalize any paused runs whose bubbles were dropped (e.g. Clear Chat)
+    # silently so a later reload or catch-up cannot resurrect their old bubbles or launch queued turns.
+    if saved_message_ids is not None:
+        server_runs.engine.stop_paused(username, safe_book_id, keep_message_ids=saved_message_ids, silent=True, advance=False)
+
+    # Return the server-side timestamp so the client can tell ITS OWN write
+    # apart from another device's. Comparing a server timestamp against
+    # the client clock is unreliable — devices drift by minutes — and a
+    # false "someone else changed this" verdict forces a full reload.
+    return {"success": True, "updatedAt": now}
 
 
 # ── Delete Book ────────────────────────────────────────────────────────────────
@@ -441,20 +480,28 @@ async def delete_book_endpoint(request: Request, book_id: str):
     username = get_authenticated_username(request)
     safe_book_id = sanitize_id(book_id, "bookId")
 
+    # First the book's runs: a running one is stopped and awaited, so nothing writes the book (its
+    # chapters, messages, context) after the rows below are gone; then their rows and queue hold.
+    await server_runs.engine.delete_book(username, safe_book_id)
     conn = get_db()
     try:
         conn.execute("DELETE FROM books WHERE username = ? AND id = ?", (username, safe_book_id))
         conn.execute("DELETE FROM messages WHERE username = ? AND book_id = ?", (username, safe_book_id))
         conn.execute("DELETE FROM book_preferences WHERE username = ? AND book_id = ?", (username, safe_book_id))
+        # Documents go with the book through their foreign key; versions have
+        # none, and a row left behind would be listed (with empty content)
+        # by a later book of the same id.
+        conn.execute("DELETE FROM versions WHERE username = ? AND book_id = ?", (username, safe_book_id))
         clear_last_active_book(conn, username, safe_book_id)
-        # documents and versions cascade-deleted via FK
         conn.commit()
     finally:
         conn.close()
 
-    # Delete content files
+    # The book's attachment rows, its context state and transcripts, the links its messages opened, then
+    # its content directory (chapter, version and attachment files).
     server_attachments.delete_book_attachments(username, safe_book_id)
     server_runs.server_context.delete_book_context(username, safe_book_id)
+    server_run_store.delete_book_links(username, safe_book_id)
     delete_book_content_dir(username, safe_book_id)
     return {"success": True}
 
@@ -469,10 +516,7 @@ async def reorder_documents(request: Request, book_id: str):
     username = get_authenticated_username(request)
     safe_book_id = sanitize_id(book_id, "bookId")
 
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON body.")
+    body = await _json_body(request)
 
     doc_ids = body.get("documentIds", [])
     if not doc_ids:
@@ -551,12 +595,9 @@ async def update_document(request: Request, book_id: str, doc_id: str):
     safe_book_id = sanitize_id(book_id, "bookId")
     safe_doc_id = sanitize_id(doc_id, "docId")
 
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON body.")
+    body = await _json_body(request)
 
-    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    now = server_documents.now_iso()
     # Text and title are the chapter; a summary is metadata about it. Only a
     # change to the chapter bumps its revision — a background summary save
     # must not turn every open tab's next write into a conflict.
@@ -637,9 +678,12 @@ async def update_document(request: Request, book_id: str, doc_id: str):
         conn.close()
 
     if changes_chapter:
+        # The title rides along: a tab that has not loaded this chapter's text
+        # still shows its title in the sidebar (bookEvents.ts).
         server_events.hub.publish(username, safe_book_id, {
             "type": "document", "kind": "updated", "documentId": safe_doc_id,
-            "revision": revision, "clientId": server_events.client_id_of(request)
+            "revision": revision, "clientId": server_events.client_id_of(request),
+            **({"title": body["title"]} if "title" in body else {})
         })
     elif "pinned" in body:
         # Other tabs resync the chapter list, which carries the pin.
@@ -661,14 +705,11 @@ async def create_documents(request: Request, book_id: str):
     username = get_authenticated_username(request)
     safe_book_id = sanitize_id(book_id, "bookId")
 
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON body.")
+    body = await _json_body(request)
 
     documents = body.get("documents", [])
     replace_all = body.get("replaceAll", False)
-    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    now = server_documents.now_iso()
 
     conn = get_db()
     try:
@@ -752,26 +793,8 @@ async def delete_document_endpoint(request: Request, book_id: str, doc_id: str):
     safe_book_id = sanitize_id(book_id, "bookId")
     safe_doc_id = sanitize_id(doc_id, "docId")
 
-    conn = get_db()
-    try:
-        conn.execute(
-            "DELETE FROM documents WHERE username = ? AND book_id = ? AND id = ?",
-            (username, safe_book_id, safe_doc_id)
-        )
-        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        conn.execute(
-            "UPDATE books SET updated_at = ? WHERE username = ? AND id = ?",
-            (now, username, safe_book_id)
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-    delete_document_content(username, safe_book_id, safe_doc_id)
-    server_events.hub.publish(username, safe_book_id, {
-        "type": "document", "kind": "deleted", "documentId": safe_doc_id,
-        "clientId": server_events.client_id_of(request)
-    })
+    now = server_documents.delete_document(username, safe_book_id, safe_doc_id,
+                                           client_id=server_events.client_id_of(request))
     return {"success": True, "updatedAt": now}
 
 
@@ -809,16 +832,13 @@ async def create_version(request: Request, book_id: str):
     username = get_authenticated_username(request)
     safe_book_id = sanitize_id(book_id, "bookId")
 
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON body.")
+    body = await _json_body(request)
 
     ver_id = sanitize_id(body.get("id", f"ver-{int(datetime.now().timestamp() * 1000)}"), "versionId")
     doc_id = body.get("documentId", "")
     title = body.get("title", "Untitled Version")
     content = body.get("content", "")
-    timestamp = body.get("timestamp", datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
+    timestamp = body.get("timestamp", server_documents.now_iso())
 
     conn = get_db()
     try:
@@ -851,12 +871,7 @@ async def delete_version(request: Request, book_id: str, version_id: str):
     finally:
         conn.close()
 
-    # Delete version content file
-    content_dir = _get_content_dir(username, safe_book_id)
-    ver_file = os.path.join(content_dir, f"ver-{safe_ver_id}.json")
-    if os.path.exists(ver_file):
-        os.remove(ver_file)
-
+    delete_version_content(username, safe_book_id, safe_ver_id)
     return {"success": True}
 
 

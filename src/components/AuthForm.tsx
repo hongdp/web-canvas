@@ -3,7 +3,8 @@ import { Shield, Sparkles, Key, User, ArrowRight, Eye, EyeOff } from 'lucide-rea
 import { useAppStore } from '../store/useAppStore'
 
 export const AuthForm: React.FC = () => {
-  const { login, register } = useAppStore()
+  const login = useAppStore(s => s.login)
+  const register = useAppStore(s => s.register)
   const [isLogin, setIsLogin] = useState<boolean>(true)
   const [username, setUsername] = useState<string>('')
   const [password, setPassword] = useState<string>('')

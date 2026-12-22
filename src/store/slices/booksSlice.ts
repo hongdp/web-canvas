@@ -1,15 +1,17 @@
 import type { StateCreator } from 'zustand'
 import type { CanvasDocument } from '../../types/document'
 import type { ChatMessage } from '../../types/chat'
-import type { AppState, ServerDocumentMeta, ServerVersionMeta } from '../types'
+import type { AppState, ServerVersionMeta } from '../types'
 import { localStorage, safeIndexedDBSet, saveDocumentsToIndexedDB } from '../persistence'
-import { loadSavedConfigs, mergeProviderConfigs, saveConfigsToCookie, saveSystemPromptsToCookie } from '../settingsPersistence'
-import { clearPendingSave, getIsInitialized, setIsInitialized } from '../syncRuntime'
+import { clearPendingSave, withAutoSavePaused } from '../syncRuntime'
 import { normalizeBrParagraphs } from '../../utils/convert'
 
 // What each chapter looked like when the server last confirmed it now lives
 // in documentSync (serverCopies), recorded on load as well as on save.
-import { CLIENT_ID, CLIENT_ID_HEADER, markSaved, mergeServerChapters, needsTextSync, recordServerCopy, resolveConflict, serverCopies } from '../documentSync'
+import { CLIENT_ID, CLIENT_ID_HEADER, abandonChapterReplace, chapterReplaceEpoch, flushChapterReplace, markSaved, mergeServerChapters, needsTextSync, newChapterBody, recordServerCopy, resolveConflict, stubFromServerMeta } from '../documentSync'
+// Benign import cycle: serverSync only references useAppStore inside function
+// bodies, and this slice only calls its helpers inside action bodies.
+import { bookSettingsBody, settingsFromServerBook } from '../serverSync'
 // Benign import cycle: this module only references useAppStore inside action
 // bodies, which run long after both modules have finished evaluating.
 import { useAppStore } from '../useAppStore'
@@ -25,9 +27,7 @@ export interface BooksSlice {
 
   // Storage & Sync state
   isStoreInitialized: boolean
-  setIsStoreInitialized: (initialized: boolean) => void
   serverSaveStatus: 'saved' | 'saving' | 'failed' | 'local-only'
-  setServerSaveStatus: (status: 'saved' | 'saving' | 'failed' | 'local-only') => void
   /**
    * Something the user must know about a save: another copy of a chapter
    * was saved first, so theirs went to version history (documentSync).
@@ -35,7 +35,6 @@ export interface BooksSlice {
   syncNotice: SyncNotice | null
   setSyncNotice: (notice: SyncNotice | null) => void
   syncToServer: () => Promise<void>
-  lastSyncedAt: string | null
   /**
    * The book's `updatedAt` as the SERVER last reported it — either when we
    * loaded the book or as returned by our own successful save. Focus-time
@@ -57,6 +56,16 @@ export interface BooksSlice {
   createNewBook: (title?: string) => Promise<void>
   switchBook: (id: string) => Promise<void>
   deleteBook: (id: string) => Promise<void>
+}
+
+/** The book stamp a write's response reports, if any (an older server sends none). */
+async function responseStamp(res: Response): Promise<string | null> {
+  try {
+    const body = await res.clone().json()
+    return body && typeof body.updatedAt === 'string' ? body.updatedAt : null
+  } catch {
+    return null
+  }
 }
 
 export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set) => ({
@@ -138,23 +147,23 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
       activeBookId: newBookId
     }
 
-    const wasInitialized = getIsInitialized()
-    setIsInitialized(false)
+    // The swap is not an edit of the book that was open: no save for it.
+    withAutoSavePaused(() => {
+      // Nor is a replacement of that book's chapters still to be sent.
+      abandonChapterReplace()
+      localStorage.setItem('web_canvas_active_book_id', newBookId)
+      localStorage.setItem('web_canvas_book_title', title)
+      saveDocumentsToIndexedDB(defaultDocs, true)
+      safeIndexedDBSet('web_canvas_versions', [])
+      localStorage.setItem('web_canvas_active_document_id', 'doc-1')
 
-    localStorage.setItem('web_canvas_active_book_id', newBookId)
-    localStorage.setItem('web_canvas_book_title', title)
-    saveDocumentsToIndexedDB(defaultDocs, true)
-    safeIndexedDBSet('web_canvas_versions', [])
-    localStorage.setItem('web_canvas_active_document_id', 'doc-1')
-
-    // Optimistically add the new book to availableBooks so it appears instantly
-    const optimisticBook = { id: newBookId, title, updatedAt: new Date().toISOString() }
-    set({
-      ...updates,
-      availableBooks: [optimisticBook, ...state.availableBooks],
+      // Optimistically add the new book to availableBooks so it appears instantly
+      const optimisticBook = { id: newBookId, title, updatedAt: new Date().toISOString() }
+      set({
+        ...updates,
+        availableBooks: [optimisticBook, ...state.availableBooks],
+      })
     })
-
-    setIsInitialized(wasInitialized)
 
     // Server sync happens in the background — UI is already updated
     if (state.user) {
@@ -170,26 +179,15 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
             body: JSON.stringify({
               id: newBookId,
               title,
-              documents: defaultDocs.map(d => ({
-                id: d.id,
-                title: d.title,
-                content: d.content,
-                createdAt: d.createdAt,
-                updatedAt: d.updatedAt
-              })),
+              documents: defaultDocs.map(newChapterBody),
               activeDocumentId: 'doc-1',
-              activeProvider: state.activeProvider,
-              providerConfigs: state.providerConfigs,
-              customSystemPrompts: state.customSystemPrompts,
-              activeSystemPromptId: state.activeSystemPromptId,
-              theme: state.theme,
-              messages: [welcomeMsg],
-              debugMode: state.debugMode
+              // The new book's chat, not the one that was open.
+              ...bookSettingsBody({ ...state, messages: [welcomeMsg] })
             })
           })
 
           if (res.ok) {
-            useAppStore.setState({ serverSaveStatus: 'saved', lastSyncedAt: new Date().toISOString() })
+            useAppStore.setState({ serverSaveStatus: 'saved' })
           } else {
             useAppStore.setState({ serverSaveStatus: 'failed' })
           }
@@ -223,83 +221,47 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
       if (res.ok) {
         const server = await res.json()
         if (server && typeof server === 'object' && Object.keys(server).length > 0) {
-          const wasInitialized = getIsInitialized()
-          setIsInitialized(false)
-
           const updates: Partial<AppState> = {
             activeBookId: id
           }
-          localStorage.setItem('web_canvas_active_book_id', id)
+          // The book as the server holds it is nothing to save back: applied
+          // with the auto-save paused (synchronous code only).
+          withAutoSavePaused(() => {
+            localStorage.setItem('web_canvas_active_book_id', id)
 
-          // Build document list from server metadata (content not loaded yet)
-          if (server.documents) {
-            const stubs: CanvasDocument[] =               server.documents.map((d: ServerDocumentMeta) => ({
-                id: d.id,
-                title: d.title,
-                content: '', // Content will be lazy-loaded
-                contentLoaded: false,
-                createdAt: d.createdAt,
-                updatedAt: d.updatedAt,
-                summary: d.summary ?? undefined,
-                summaryContentHash: d.summaryContentHash ?? undefined,
-                ...(typeof d.revision === 'number' ? { revision: d.revision } : {}),
-                ...(d.pinned ? { pinned: true } : {}),
+            // Build document list from server metadata (content not loaded yet)
+            if (server.documents) {
+              // The list is the server's again: a replacement that did not
+              // reach it is not sent over it later (documentSync).
+              abandonChapterReplace()
+              const stubs: CanvasDocument[] = server.documents.map(stubFromServerMeta)
+              // Another book's chapters are not this one's to keep.
+              const docs = sameBook ? mergeServerChapters(stubs, state.documents) : stubs
+              updates.documents = docs
+              saveDocumentsToIndexedDB(docs, true)
+            }
+            if (server.versions) {
+              // Versions from new API don't include content (lazy-loaded).
+              // Replaced with the server's list here, while the initial sync
+              // (serverSync) merges it into the local one and backfills.
+              updates.versions = server.versions.map((v: ServerVersionMeta) => ({
+                id: v.id,
+                documentId: v.documentId,
+                title: v.title,
+                timestamp: v.timestamp,
+                content: '', // Lazy-loaded on demand
               }))
-            // Another book's chapters are not this one's to keep.
-            const docs = sameBook ? mergeServerChapters(stubs, state.documents) : stubs
-            updates.documents = docs
-            saveDocumentsToIndexedDB(docs, true)
-          }
-          if (server.versions) {
-            // Versions from new API don't include content (lazy-loaded)
-            updates.versions = server.versions.map((v: ServerVersionMeta) => ({
-              id: v.id,
-              documentId: v.documentId,
-              title: v.title,
-              timestamp: v.timestamp,
-              content: '', // Lazy-loaded on demand
-            }))
-            safeIndexedDBSet('web_canvas_versions', updates.versions)
-          }
-          if (server.bookTitle) {
-            updates.bookTitle = server.bookTitle
-            localStorage.setItem('web_canvas_book_title', server.bookTitle)
-          }
-          if (server.activeDocumentId) {
-            updates.activeDocumentId = server.activeDocumentId
-            localStorage.setItem('web_canvas_active_document_id', server.activeDocumentId)
-          }
-          if (server.activeProvider) {
-            updates.activeProvider = server.activeProvider
-            localStorage.setItem('web_canvas_active_provider', server.activeProvider)
-          }
-          if (server.providerConfigs) {
-            const currentConfigs = state.providerConfigs || loadSavedConfigs()
-            const mergedConfigs = mergeProviderConfigs(currentConfigs, server.providerConfigs)
-            updates.providerConfigs = mergedConfigs
-            saveConfigsToCookie(mergedConfigs)
-          }
-          if (server.customSystemPrompts) {
-            updates.customSystemPrompts = server.customSystemPrompts
-            saveSystemPromptsToCookie(server.customSystemPrompts, server.activeSystemPromptId || 'prompt-none')
-          }
-          if (server.activeSystemPromptId) {
-            updates.activeSystemPromptId = server.activeSystemPromptId
-          }
-          if (server.theme) {
-            updates.theme = server.theme
-            localStorage.setItem('web_canvas_theme', server.theme)
-          }
-          if (server.messages) updates.messages = server.messages
-          if (server.debugMode !== undefined) {
-            updates.debugMode = server.debugMode
-            localStorage.setItem('web_canvas_debug_mode', String(server.debugMode))
-          }
+              safeIndexedDBSet('web_canvas_versions', updates.versions)
+            }
+            Object.assign(updates, settingsFromServerBook(server, state.providerConfigs))
 
-          set(updates)
-          setIsInitialized(wasInitialized)
+            set(updates)
+          })
 
-          // Now lazy-load the active document's content
+          // Now lazy-load the active document's content. Its store update is
+          // made with the auto-save running: the book save it schedules is
+          // what records this book as the account's last active one on the
+          // server (only a book write does; see server_db.record_last_active_book).
           const activeDocId = updates.activeDocumentId || server.activeDocumentId
           const keptLocal = useAppStore.getState().documents.find(d => d.id === activeDocId)?.unsynced
           if (activeDocId && !keptLocal) {
@@ -326,7 +288,7 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
             }
           }
         }
-        set({ serverSaveStatus: 'saved', lastSyncedAt: new Date().toISOString(), lastSeenServerUpdatedAt: server.updatedAt || null })
+        set({ serverSaveStatus: 'saved', lastSeenServerUpdatedAt: server.updatedAt || null })
       } else {
         set({ serverSaveStatus: 'failed' })
         if (res.status === 401) {
@@ -371,12 +333,9 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
 
   // Storage & Sync implementation
   isStoreInitialized: false,
-  setIsStoreInitialized: (initialized) => set({ isStoreInitialized: initialized }),
   serverSaveStatus: 'local-only',
-  setServerSaveStatus: (status) => set({ serverSaveStatus: status }),
   syncNotice: null,
   setSyncNotice: (notice) => set({ syncNotice: notice }),
-  lastSyncedAt: null,
   lastSeenServerUpdatedAt: null,
   setLastSeenServerUpdatedAt: (value) => set({ lastSeenServerUpdatedAt: value }),
 
@@ -394,11 +353,43 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
       : {})
   },
   syncToServer: async () => {
-    const state = useAppStore.getState()
-    if (!state.user) return
+    if (!useAppStore.getState().user) return
 
-    const bookId = state.activeBookId || 'default'
+    const bookId = useAppStore.getState().activeBookId || 'default'
     set({ serverSaveStatus: 'saving' })
+    // A replacement of the whole chapter list goes first (documentSync): a
+    // chapter PUT before it would 404 and append to the list being replaced.
+    // Until it lands nothing else is sent; the next save tries again.
+    const flushed = await flushChapterReplace(bookId)
+    // Read after the replacement: it changed what is synced.
+    const state = useAppStore.getState()
+    // Problem: the state is read after an await, but bookId before it. A book
+    //   created or opened while the replacement was out made this save PUT
+    //   that book's title, chat and chapter order to the old book's URL (the
+    //   server replaced the old book's whole conversation), then POST its
+    //   chapters there.
+    // Root cause: createNewBook does not wait for a save under way; it only
+    //   cancels the pending one and abandons the replacement.
+    // Fix: a save is for the book it started on. Once another book is open,
+    //   or nobody is signed in, it sends nothing and leaves the status to
+    //   whoever swapped the book.
+    if (!state.user || (state.activeBookId || 'default') !== bookId) return
+    if (!flushed) {
+      set({ serverSaveStatus: 'failed' })
+      return
+    }
+    // Problem: a save whose book PUT was out when the writer replaced all
+    //   chapters went on with the list it had read before the import. The
+    //   replaced chapters had lost their server copies, so each was PUT, got
+    //   404 and was POSTed back: the server held the old chapters again,
+    //   after the new ones.
+    // Fix: a replacement started after this save read its state makes the
+    //   rest of it stale; it sends no chapter. Only a replacement of THIS
+    //   book counts: one in a book opened meanwhile leaves this save to
+    //   finish, since nothing else would send its chapters. The import's own
+    //   store write scheduled the save that sends the new list (useAppStore's
+    //   subscription), so this one reports nothing either.
+    const epoch = chapterReplaceEpoch(bookId)
     try {
       // 1. Sync book metadata + settings + messages via PUT /api/books/{bookId}
       const metaRes = await fetch(`/api/books/${bookId}`, {
@@ -410,13 +401,7 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
         body: JSON.stringify({
           bookTitle: state.bookTitle,
           activeDocumentId: state.activeDocumentId,
-          activeProvider: state.activeProvider,
-          providerConfigs: state.providerConfigs,
-          customSystemPrompts: state.customSystemPrompts,
-          activeSystemPromptId: state.activeSystemPromptId,
-          theme: state.theme,
-          messages: state.messages,
-          debugMode: state.debugMode,
+          ...bookSettingsBody(state),
           documentOrder: state.documents.map(d => d.id)
         })
       })
@@ -424,6 +409,17 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
         set({ user: null, serverSaveStatus: 'local-only' })
         alert('You have been logged out because another session has started on the server.')
         window.location.reload()
+        return
+      }
+      // Stale (see above): no chapter, and not the book's create with the old
+      // list either. Our write's stamp is still ours, so the focus check skips it.
+      const stale = async () => {
+        if (metaRes.ok && (useAppStore.getState().activeBookId || 'default') === bookId) {
+          useAppStore.getState().adoptServerUpdatedAt(await responseStamp(metaRes))
+        }
+      }
+      if (chapterReplaceEpoch(bookId) !== epoch) {
+        await stale()
         return
       }
       if (metaRes.status === 404) {
@@ -439,19 +435,13 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
             title: state.bookTitle,
             documents: state.documents
               .filter(d => d.contentLoaded !== false)
-              .map(d => ({ id: d.id, title: d.title, content: d.content, createdAt: d.createdAt, updatedAt: d.updatedAt })),
+              .map(newChapterBody),
             activeDocumentId: state.activeDocumentId,
-            activeProvider: state.activeProvider,
-            providerConfigs: state.providerConfigs,
-            customSystemPrompts: state.customSystemPrompts,
-            activeSystemPromptId: state.activeSystemPromptId,
-            theme: state.theme,
-            messages: state.messages,
-            debugMode: state.debugMode
+            ...bookSettingsBody(state)
           })
         })
         if (createRes.ok) {
-          set({ serverSaveStatus: 'saved', lastSyncedAt: new Date().toISOString() })
+          set({ serverSaveStatus: 'saved' })
         } else {
           set({ serverSaveStatus: 'failed' })
         }
@@ -465,21 +455,16 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
       // Fix: skip documents whose synced fields are reference-identical to
       //   what the last successful PUT sent (the store replaces a document
       //   object whenever it changes, so reference checks are sufficient).
-      // Only what the server does not hold yet: a chapter whose text differs
-      // from its server copy (or is flagged unsynced) sends text and the
-      // revision it is based on; one whose summary alone changed sends just
-      // the summary, which does not bump its revision (documentSync).
+      // Only what the server does not hold yet: a chapter whose text or title
+      // differs from its server copy (or is flagged unsynced) sends both with
+      // the revision it is based on. Every PUT here carries text: a chapter
+      // with none to send makes no request (the handler would bump the
+      // chapter's revision and the book's stamp for nothing).
       const docsToSync = state.documents
-        .filter(d => d.contentLoaded !== false)
-        .filter(d => {
-          const prev = serverCopies.get(d.id)
-          return needsTextSync(d) || !prev ||
-            prev.summary !== d.summary || prev.summaryContentHash !== d.summaryContentHash
-        })
-      const sentCopies = docsToSync.map(d => ({ title: d.title, content: d.content, summary: d.summary, summaryContentHash: d.summaryContentHash }))
+        .filter(d => d.contentLoaded !== false && needsTextSync(d))
+      const sentCopies = docsToSync.map(d => ({ title: d.title, content: d.content }))
       const docSyncPromises = docsToSync
         .map((d, i) => {
-          const sendText = needsTextSync(d)
           return fetch(`/api/books/${bookId}/documents/${d.id}`, {
             method: 'PUT',
             headers: {
@@ -488,20 +473,18 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
               [CLIENT_ID_HEADER]: CLIENT_ID
             },
             body: JSON.stringify({
-              ...(sendText
-                ? { title: d.title, content: d.content, ...(d.revision !== undefined ? { baseRevision: d.revision } : {}) }
-                : {}),
-              summary: d.summary ?? null,
-              summaryContentHash: d.summaryContentHash ?? null
+              title: d.title,
+              content: d.content,
+              ...(d.revision !== undefined ? { baseRevision: d.revision } : {})
             })
           }).then(async res => {
             if (res.ok) {
               let body: { updatedAt?: string; revision?: number } | null = null
               try { body = await res.clone().json() } catch { /* older server: no body */ }
               useAppStore.getState().adoptServerUpdatedAt(body?.updatedAt)
-              const prev = serverCopies.get(d.id)
-              markSaved(d.id, sendText ? sentCopies[i] : { ...sentCopies[i], title: prev?.title ?? d.title, content: prev?.content ?? d.content },
-                sendText ? body?.revision : undefined)
+              // Quiet unless the book PUT failed: then the save this schedules
+              // re-sends the metadata, as before.
+              markSaved(d.id, sentCopies[i], body?.revision, { quiet: metaRes.ok })
             } else if (res.status === 409) {
               // Another tab or device saved this chapter first.
               try {
@@ -519,6 +502,12 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
         })
 
       const docResults = await Promise.all(docSyncPromises)
+      // A replacement started while the chapter PUTs were out: a 404 here is
+      // a replaced chapter, not one to create again.
+      if (chapterReplaceEpoch(bookId) !== epoch) {
+        await stale()
+        return
+      }
 
       // Check if any document wasn't found (404) and needs to be created
       for (let i = 0; i < docResults.length; i++) {
@@ -526,6 +515,12 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
         if (res && res.status === 404) {
           const doc = docsToSync[i]
           if (doc) {
+            // Each create is awaited in turn: a replacement started while one
+            // was out makes the chapters still to create replaced ones.
+            if (chapterReplaceEpoch(bookId) !== epoch) {
+              await stale()
+              return
+            }
             await fetch(`/api/books/${bookId}/documents`, {
               method: 'POST',
               headers: {
@@ -534,11 +529,13 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
                 [CLIENT_ID_HEADER]: CLIENT_ID
               },
               body: JSON.stringify({
-                documents: [{ id: doc.id, title: doc.title, content: doc.content, createdAt: doc.createdAt, updatedAt: doc.updatedAt }]
+                documents: [newChapterBody(doc)]
               })
             }).then(res => res.ok ? res.json() : null)
               .then(body => {
                 useAppStore.getState().adoptServerUpdatedAt(body?.updatedAt)
+                // Not quiet: the server appended the chapter, and the save
+                // this schedules sends where it belongs (documentOrder).
                 if (body) markSaved(doc.id, sentCopies[i], body.revision ?? 1)
               })
               .catch(e => console.error(`Failed to create document ${doc.id}`, e))
@@ -549,15 +546,8 @@ export const createBooksSlice: StateCreator<AppState, [], [], BooksSlice> = (set
       if (metaRes.ok) {
         // Record the server's own timestamp for OUR write, so the focus-time
         // check does not mistake it for another device's change.
-        let ourServerUpdatedAt: string | null = null
-        try {
-          const body = await metaRes.clone().json()
-          if (body && typeof body.updatedAt === 'string') ourServerUpdatedAt = body.updatedAt
-        } catch { /* older server: no updatedAt in the response */ }
-        set({
-          serverSaveStatus: 'saved',
-          lastSyncedAt: new Date().toISOString()
-        })
+        const ourServerUpdatedAt = await responseStamp(metaRes)
+        set({ serverSaveStatus: 'saved' })
         // Through adopt (max), NOT a direct write: the doc PUTs above already
         // adopted their (newer) stamps, and this block runs after them — a
         // direct write here regressed the baseline to the meta PUT's older

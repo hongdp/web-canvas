@@ -1,6 +1,15 @@
 """JavaScript string semantics the ports need and Python lacks."""
+import math
 
 JS_WS = "\t\n\v\f\r                  　﻿"
+
+#: The `\s` class of a JavaScript regex as a Python character class, to build patterns from.
+JS_WS_CLASS = "[" + "".join("\\" + c if c in "\\]^-" else c for c in JS_WS) + "]"
+
+
+def js_round(x: float) -> int:
+    """Math.round: halves round up (Python's round() rounds them to even)."""
+    return int(math.floor(x + 0.5))
 
 
 def js_trim(s: str) -> str:

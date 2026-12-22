@@ -1,4 +1,4 @@
-"""Port of src/agent/registry.ts — the one list of tools."""
+"""The one list of tools (formerly src/agent/registry.ts, the name agentic_chat_loop.md uses)."""
 import inspect
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
 
@@ -12,7 +12,7 @@ class Tool:
                  execute: Callable[..., Awaitable[Dict[str, Any]]],
                  parse: Optional[Callable[[Optional[Dict[str, Any]]], ParseResult]] = None,
                  is_available: Optional[Callable[[ToolContext], bool]] = None,
-                 preview: Optional[Callable[[str, ToolContext], None]] = None,
+                 preview: Optional[Callable[[str, ToolContext], Optional[bool]]] = None,
                  markup_form: bool = False, native_on_markup: bool = False, run_last: bool = False,
                  aliases: Optional[List[str]] = None, renumbers: bool = False) -> None:
         self.name = name

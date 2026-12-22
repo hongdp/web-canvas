@@ -23,7 +23,7 @@ def build_gemini_request(
     system_message = next((m for m in messages if m.get("role") == "system"), None)
 
     # Gemini keys a function result by the tool's NAME, not a call id. The
-    # client sends `name` on every tool message; recovering it from the call
+    # run puts `name` on every tool message; recovering it from the call
     # it answers covers a message that arrives without one.
     call_names: Dict[str, str] = {}
     for message in messages:
@@ -158,6 +158,10 @@ def _handle_gemini_chunk(
         # Detect response-level safety blocks or abnormal termination
         # (e.g. SAFETY, RECITATION).
         finish_reason = candidate.get("finishReason")
+        # Any end other than STOP is recorded for the log and the step journal
+        # (GenerationJob.note_stop_reason); MAX_TOKENS goes on as before, the rest fail the job.
+        if finish_reason and finish_reason != "STOP":
+            job.note_stop_reason(str(finish_reason))
         if finish_reason and finish_reason not in ("STOP", "MAX_TOKENS"):
             raise ProviderError(
                 f"Content generation blocked or terminated abnormally: {finish_reason}"
@@ -176,7 +180,7 @@ def _handle_gemini_chunk(
             if isinstance(function_call, dict):
                 # Gemini delivers a call whole, not in fragments, so it is one
                 # delta carrying the complete arguments — and each call gets
-                # the next index (streamGemini's `functionCallIndex++`), since
+                # the next index, since
                 # parallel calls sharing index 0 merge into one garbage call.
                 # Compact, non-ASCII-preserving JSON mirrors
                 # `JSON.stringify(args ?? {})` byte for byte.

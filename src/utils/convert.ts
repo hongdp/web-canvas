@@ -1,9 +1,14 @@
+import { pipeTableHtml, tableText } from './paragraphs'
+import { stripDiffMarkup } from './diff'
+
 /**
  * Convert structured TipTap HTML to clean Markdown text.
  */
 export function htmlToMarkdown(html: string): string {
   const parser = new DOMParser()
-  const doc = parser.parseFromString(html, 'text/html')
+  // The accepted reading: a table row a pending change removes goes whole,
+  // instead of leaving an empty "|  |" row behind its dropped <del> text.
+  const doc = parser.parseFromString(stripDiffMarkup(html), 'text/html')
   
   function convertNode(node: Node): string {
     if (node.nodeType === Node.TEXT_NODE) {
@@ -68,6 +73,15 @@ export function htmlToMarkdown(html: string): string {
         return '\n'
       case 'HR':
         return '---\n\n'
+      case 'TABLE': {
+        // A pipe table; markdown needs a header row, so the first row is one.
+        const rows = tableText(element.outerHTML.replace(/<del\b[^>]*>[\s\S]*?<\/del>/gi, '')).split('\n')
+        if (rows.length && !/^\|(?: --- \|)+$/.test(rows[1] ?? '')) {
+          const columns = (rows[0].match(/(?<!\\)\|/g)?.length ?? 2) - 1
+          rows.splice(1, 0, `|${Array.from({ length: columns }, () => ' --- ').join('|')}|`)
+        }
+        return `${rows.join('\n')}\n\n`
+      }
       case 'INS':
         return childrenContent // Keep additions normally
       case 'DEL':
@@ -90,11 +104,19 @@ export function htmlToMarkdown(html: string): string {
  */
 export function htmlToPlainText(html: string): string {
   const parser = new DOMParser()
-  const doc = parser.parseFromString(html, 'text/html')
+  const doc = parser.parseFromString(stripDiffMarkup(html), 'text/html')
   
   // Strip deletion marks to prevent them appearing in plain text export
   const dels = doc.querySelectorAll('del')
   dels.forEach((del) => del.remove())
+
+  // A table as its rows, one line each ("| a | b |"): innerText of an
+  // unrendered document runs the cells together.
+  doc.querySelectorAll('table').forEach((table) => {
+    const block = doc.createElement('p')
+    block.textContent = tableText(table.outerHTML)
+    table.replaceWith(block)
+  })
   
   return doc.body.innerText || doc.body.textContent || ''
 }
@@ -230,7 +252,22 @@ export function markdownToHtml(markdown: string): string {
       continue
     }
 
-    // 5. Handle Lists
+    // 5. Handle pipe tables: a "| a | b |" line with a "| --- |" line under it, and the rows after.
+    if (/^\|.*\|$/.test(trimmedLine) && /^\|(?:\s*:?-{3,}:?\s*\|)+$/.test((lines[i + 1] ?? '').trim())) {
+      let end = i
+      while (end < lines.length && /^\|.*\|$/.test(lines[end].trim())) end++
+      const table = pipeTableHtml(lines.slice(i, end).join('\n'), parseInlineMarkdown)
+      if (table) {
+        i = end - 1
+        flushList()
+        flushBlockquote()
+        flushParagraph()
+        html += table
+        continue
+      }
+    }
+
+    // 6. Handle Lists
     const ulMatch = line.match(/^\s*[-*+]\s+(.*)$/)
     const olMatch = line.match(/^\s*\d+\.\s+(.*)$/)
 
@@ -377,15 +414,31 @@ function lineBreaksOf(container: Element): Element[] {
   })
 }
 
+/** At most this many line breaks of one block are cut; the rest stay in its last paragraph. */
+const MAX_BRS_PER_BLOCK = 10000
+
 /**
- * Cut a container into paragraphs at its line breaks, emptying it.
+ * Cut a container into paragraphs at its line breaks (`brs`: its
+ * lineBreaksOf, in document order), emptying it.
  *
  * Uses Range.extractContents, which clones any partially-selected inline
  * ancestors — that is what makes `<span>a<br>b</span>` become
  * `<p><span>a</span></p><p><span>b</span></p>` instead of losing the span or
  * being skipped entirely.
+ *
+ * Problem: a pasted wall of several thousand lines in one block stalled the
+ *   main thread for seconds (measured in Chromium, 9,000 lines: 8.3 s).
+ * Root cause: the loop asked for "the first break left" on every cut, which
+ *   re-scanned the whole remaining block per line, and it made a new Range
+ *   per cut — every live Range is updated on each DOM mutation until it is
+ *   collected, so the cuts slowed each other down.
+ * Fix: the breaks are collected once and ONE Range is reused. A cut takes
+ *   only what precedes its break, and the partially selected ancestors are
+ *   cloned into the fragment while the originals stay, so every later break
+ *   is still in the container under the same inline ancestors (same input,
+ *   24 ms).
  */
-function cutIntoParagraphs(doc: Document, container: Element): HTMLParagraphElement[] {
+function cutIntoParagraphs(doc: Document, container: Element, brs: Element[]): HTMLParagraphElement[] {
   const paragraphs: HTMLParagraphElement[] = []
   const wrap = (frag: DocumentFragment) => {
     const p = doc.createElement('p')
@@ -393,10 +446,8 @@ function cutIntoParagraphs(doc: Document, container: Element): HTMLParagraphElem
     return p
   }
 
-  for (let guard = 0; guard < 10000; guard++) {
-    const br = lineBreaksOf(container)[0]
-    if (!br) break
-    const range = doc.createRange()
+  const range = doc.createRange()
+  for (const br of brs.slice(0, MAX_BRS_PER_BLOCK)) {
     range.setStart(container, 0)
     range.setEndBefore(br)
     const frag = range.extractContents()
@@ -428,7 +479,7 @@ function cutIntoParagraphs(doc: Document, container: Element): HTMLParagraphElem
  *
  * Parsing happens in the inert document produced by DOMParser, which has no
  * browsing context — embedded <img> elements are therefore never loaded or
- * decoded (see the performance note in App.tsx).
+ * decoded (see the perf contract in utils/titleSync.ts).
  */
 export function normalizeBrParagraphs(html: string): string {
   if (!/<br/i.test(html)) return html
@@ -438,9 +489,10 @@ export function normalizeBrParagraphs(html: string): string {
   // 1. Leaf blocks: split in place.
   for (const block of Array.from(doc.body.querySelectorAll(SPLITTABLE_SELECTOR))) {
     if (block.querySelector(BLOCK_SELECTOR)) continue // not a leaf; its children get their own pass
-    if (lineBreaksOf(block).length < MIN_BRS_TO_SPLIT) continue
+    const brs = lineBreaksOf(block)
+    if (brs.length < MIN_BRS_TO_SPLIT) continue
 
-    const paragraphs = cutIntoParagraphs(doc, block)
+    const paragraphs = cutIntoParagraphs(doc, block, brs)
     if (paragraphs.length < 2) {
       // Nothing gained — put the content back exactly where it was.
       paragraphs.forEach((p) => {
@@ -450,7 +502,11 @@ export function normalizeBrParagraphs(html: string): string {
     }
     const frag = doc.createDocumentFragment()
     paragraphs.forEach((p) => frag.appendChild(p))
-    block.replaceWith(frag)
+    // A table cell is structure, not a wrapper: replacing it would leave
+    // loose <p>s inside a <tr>, which the parser hoists out of the table.
+    // Its paragraphs go inside it instead.
+    if (block.tagName === 'TD' || block.tagName === 'TH') block.replaceChildren(frag)
+    else block.replaceWith(frag)
   }
 
   // 2. Bare top-level runs: content pasted without any block wrapper. Existing
@@ -652,3 +708,70 @@ export function splitTxtToChapters(text: string): { title: string; content: stri
 
 
 
+
+// ── Layout tables (docs/features/tables.md §2) ──────────────────────────────
+
+/** A cell holding more than this many non-empty blocks, or characters, is page layout. */
+const LAYOUT_CELL_BLOCKS = 3
+const LAYOUT_CELL_CHARS = 300
+const CELL_BLOCK_SELECTOR = 'p,div,blockquote,ul,ol,li,h1,h2,h3,h4,h5,h6,pre,figure'
+
+/**
+ * Whether a table lays out a page rather than holding data.
+ *
+ * Problem: a forum page wraps each post in tables — a table around the
+ *   thread, one per post, a two-cell row for author and body. Before the
+ *   editor had tables they flattened on paste; once it had them, a pasted
+ *   post landed as one giant cell, nested tables inside (2026-11-25).
+ * A data table has rows, columns and short cells. So a table is layout when
+ * it holds another table, has one row or one column, or has a cell with more than
+ * LAYOUT_CELL_BLOCKS non-empty blocks or LAYOUT_CELL_CHARS characters.
+ */
+function isLayoutTable(table: HTMLTableElement): boolean {
+  if (table.querySelector('table')) return true
+  const rows = Array.from(table.rows)
+  // One row is a strip (a post's toolbar), not data; one column is a stack.
+  if (rows.length < 2 || rows.every(row => row.cells.length <= 1)) return true
+  return rows.some(row => Array.from(row.cells).some(cell => {
+    if ((cell.textContent || '').trim().length > LAYOUT_CELL_CHARS) return true
+    const blocks = Array.from(cell.querySelectorAll(CELL_BLOCK_SELECTOR))
+      .filter(block => (block.textContent || '').trim() || block.querySelector(MEDIA_SELECTOR))
+    return blocks.length > LAYOUT_CELL_BLOCKS
+  }))
+}
+
+/**
+ * Pasted HTML with its layout tables taken apart: each cell's content in
+ * reading order (row by row, cell by cell), a cell of inline content as a
+ * paragraph of its own. Tables holding data stay tables. Innermost first, so
+ * a data table inside a layout table survives it.
+ */
+export function unwrapLayoutTables(html: string): string {
+  if (!/<table\b/i.test(html)) return html
+  // A copy made inside the editor (ProseMirror marks it data-pm-slice) is the
+  // writer's own table — one copied row or column is still a table, and
+  // prosemirror-tables pastes it over a cell selection (review of PR 174).
+  // Matched as an attribute only: a page whose TEXT mentions "data-pm-slice="
+  // (a post about ProseMirror) is not the editor's copy.
+  if (/<[a-z][^>]*\sdata-pm-slice="/i.test(html)) return html
+  const doc = new DOMParser().parseFromString(html, 'text/html')
+  const tables = Array.from(doc.body.querySelectorAll('table')).reverse()
+  for (const table of tables) {
+    if (!isLayoutTable(table)) continue
+    const frag = doc.createDocumentFragment()
+    for (const row of Array.from(table.rows)) {
+      for (const cell of Array.from(row.cells)) {
+        const hasBlock = Array.from(cell.children).some(child => child.matches(`${CELL_BLOCK_SELECTOR},table`))
+        if (hasBlock) {
+          while (cell.firstChild) frag.appendChild(cell.firstChild)
+        } else if ((cell.textContent || '').trim() || cell.querySelector(MEDIA_SELECTOR)) {
+          const p = doc.createElement('p')
+          while (cell.firstChild) p.appendChild(cell.firstChild)
+          frag.appendChild(p)
+        }
+      }
+    }
+    table.replaceWith(frag)
+  }
+  return doc.body.innerHTML
+}

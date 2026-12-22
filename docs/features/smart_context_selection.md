@@ -64,11 +64,12 @@ automation.
 > buttons, and the staleness machinery (`isSummaryStale`,
 > `hashDocumentContent`, `detectSummaryLanguage`, `buildSummaryInput`).
 >
-> **The data is not.** `summary` and `summaryContentHash` remain on
-> `CanvasDocument`, are still persisted and server-synced, still render in the
-> sidebar and the overview drawer, and still feed both the chapter index and
-> the scorer's keyword-overlap signal. Existing summaries keep working; new
-> chapters simply have none, and the index falls back to a content digest.
+> **Nor is the data used.** `summary` and `summaryContentHash` stay on
+> `CanvasDocument` only as `@deprecated` fields, so older IndexedDB records
+> still type-check; the client neither loads, sends nor shows them, and
+> neither the chapter index nor the scorer reads them (design.md, 2026-10-11
+> and 2026-12-03). The server keeps its `summary` columns, and its API still
+> accepts and returns them; nothing uses them.
 >
 > Deleting it also removed the last background producer of requests against the
 > single-slot local endpoint — see context_engine.md §3.

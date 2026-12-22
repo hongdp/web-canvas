@@ -17,26 +17,39 @@ Anonymous: one shared browser, a fresh context per call — no cookies, no
 storage, no session, no Referer. WEB_PROXY routes everything through a proxy
 (e.g. a local Tor at socks5://127.0.0.1:9050). Every request a page makes is
 refused when its host resolves to a private, loopback, link-local or reserved
-address: the server sits on a LAN beside its own API.
+address: the server sits on a LAN beside its own API. The one exception is a
+host and port the USER wrote in their message (`lan` below, from the run's
+user_urls), for an account named in WEB_LAN_LINK_USERS (none by default:
+registration is open, and any account's link would reach the LAN): that
+page, and that host's requests, may reach a LAN address — never loopback,
+link-local or multicast — with the Basic credentials WEB_LAN_CREDENTIALS
+names for it. A link the page or the model came up with does not open a LAN
+host.
+
+This module holds the browser, the address rules and the fetching (pages,
+images, pasted images). What a page's HTML says is read by server_web_pages;
+the image caps and shrink_image are server_images — tests patch a cap or a
+parser on the module that owns it.
 """
 import asyncio
 import base64
-import io
+import contextlib
 import ipaddress
 import logging
-import math
 import os
 import re
 import socket
 import time
 import weakref
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse, urlsplit
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+from urllib.parse import quote_plus, unquote, urljoin, urlparse, urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
 
 from server_auth import get_authenticated_username
+from server_images import IMAGE_MAX_SIDE, WebError, image_decode_cost, shrink_image
+from server_web_pages import content_frame, is_bot_check, is_challenge_page, page_links, parse_search_results, readable_paragraphs
 
 logger = logging.getLogger("web_canvas.web")
 router = APIRouter()
@@ -49,64 +62,24 @@ PAGE_CACHE_ENTRIES = 64
 #: Seconds between two visits to the same host (serially, a second apart). Following a page's links means
 #: several visits to one site in a row; spaced out they keep the load on the site low.
 HOST_INTERVAL_SECONDS = 1.0
-#: Links listed per page (each costs the model a line).
-MAX_PAGE_LINKS = 300
 MAX_PAGES_PER_USER = 2
 MAX_SEARCH_RESULTS = 10
 BLOCKED_RESOURCES = {"image", "media", "font"}
-#: web_images: per call, per image on the wire, and the longest side kept (the editor shows ~800 px).
+#: Image fetch limits shared across web_images, view_images and paste_images (the longest side kept is
+#: server_images.IMAGE_MAX_SIDE; stored animations are capped separately at server_images.MAX_ANIMATION_BYTES).
+#: 32 MB lets large animated GIFs/WebPs reach shrink_image (first-frame JPEG for view_images, or resized
+#: <= 4 MB animation / still fallback for chapters) while pixel, scan and decode-memory caps bound decoding.
 MAX_IMAGES_PER_CALL = 20
-MAX_IMAGE_BYTES = 8 * 1024 * 1024
-IMAGE_MAX_SIDE = 1200
-#: Pixels an image may have before it is decoded (a small file can declare a huge canvas).
-MAX_IMAGE_PIXELS = 40_000_000
-#: The pixel cap for formats the decoder cannot scale down while decoding (PNG, GIF, WebP): they are
-#: decoded at full size, ~4 bytes a pixel, so a tiny solid-colour file can declare a huge canvas.
-MAX_UNDRAFTED_PIXELS = 16_000_000
-#: Bytes ONE decode may take (decode_cost, from the header): a large photo may decode alone. Pasted
-#: images also share PASTE_DECODE_MEMORY across their concurrent decodes.
-MAX_DECODE_BYTES = 320 * 1024 * 1024
-#: Peak bytes per pixel of shrink_image by format and alpha, MEASURED with Pillow 12.2 (peak RSS of a
-#: fresh process decoding noise images): PNG RGB 5.6, RGBA 9.6, palette 6.6 (converted to RGB first);
-#: WebP 16.1–16.8 / 17.7; JPEG ~7.8 per DRAFTED pixel. Each is rounded up by ~20–30% so another
-#: Pillow version or allocator still fits (the backend tests re-measure and hold the table to it).
-DECODE_BYTES_PER_PIXEL = {
-    ("PNG", False): 8.5, ("PNG", True): 13.0,
-    ("GIF", False): 8.5, ("GIF", True): 13.0,
-    ("WEBP", False): 21.5, ("WEBP", True): 23.0,
-    ("JPEG", False): 9.5,
-}
-#: A progressive JPEG also holds its coefficients at full size: 2 bytes per sample, and the samples
-#: per pixel follow the chroma subsampling (4:2:0 → 1.5, 4:4:4 → 3, CMYK 4:4:4:4 → 4). Measured
-#: ~2.8–3.0 bytes per pixel for 4:2:0; this is that rate plus ~20%.
-DECODE_BYTES_PER_COEFFICIENT_SAMPLE = 2.4
-#: Scans a JPEG may have: each scan of a progressive JPEG is a decode pass, so a crafted file with
-#: thousands of tiny scans pins a decode thread for minutes (a normal progressive JPEG has ~10).
-MAX_JPEG_SCANS = 100
-#: The src attributes a page's images use, lazy-loading pages included.
-# The full-size and lazy-loading addresses (`zoomfile`, `file`, `data-src`...)
-# come before `src`, which on such a page is often a placeholder (src="none.gif").
-_IMAGE_SRC_ATTRS = ("zoomfile", "file", "data-original", "data-src", "data-lazy-src", "data-lazy", "data-url", "data-echo", "src")
-# A page's decoration rather than its pictures: a site's own chrome (logo,
-# icons, emoticons, rank badges, buttons, tiny GIFs) is skipped.
-_DECORATION_PATH = re.compile(r"/(?:templates?|skins?|themes?|static/(?:image|img)|images/(?:default|common|smilies|icons?|buttons?|face|emot\w*)|"
-                              r"smilies|smileys|emoji|emoticons?|icons?|avatars?|badges?|ranks?)/", re.I)
-_DECORATION_NAME = re.compile(r"(?:^|[/_.-])(?:logo|icon|favicon|avatar|star_level\d*|rank\w*|banner|button|btn|back|spacer|blank|pixel|"
-                              r"none|loading|attachimg|online_member|userinfo|ding\w*|qq|yahoo|msn|forumlink|desktop|mobile)\d*\.(?:gif|png|jpe?g|webp)$", re.I)
+MAX_IMAGE_BYTES = 32 * 1024 * 1024
 # DuckDuckGo's lite page: the html.duckduckgo.com page, Bing, Brave, Mojeek
 # and Startpage all answered the headless browser with a challenge page
 # (measured 2026-10-10); this one returned results. A challenge is never
 # worked around — the search reports that it was refused.
 SEARCH_URL = "https://lite.duckduckgo.com/lite/?q="
-_BLOCKS = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "pre", "dt", "dd", "figcaption", "td"]
-_DROP = ["script", "style", "noscript", "nav", "header", "footer", "aside", "form", "svg", "iframe", "button", "select"]
-# Tags that run inside a paragraph: their text joins the text around them.
-_INLINE = {"a", "span", "font", "b", "strong", "i", "em", "u", "s", "small", "big", "sub", "sup", "label", "abbr", "cite", "code",
-           "mark", "q", "time", "del", "ins", "kbd", "var", "wbr", "nobr", "tt"}
 
 
-class WebError(Exception):
-    """A visit or a search that failed, worded for the model."""
+#: The host:ports of the user's own links this turn: the only ones that may be LAN addresses.
+LanHosts = FrozenSet[Tuple[str, Optional[int]]]
 
 
 # ── Pure parts ───────────────────────────────────────────────────────────────
@@ -127,435 +100,6 @@ def chromium_user_agent(version: str) -> str:
     return f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
 
 
-def _image_source(el, base_url: str) -> str:
-    """An <img>'s address (lazy-loading attributes included), absolute, or '' when it has none worth fetching."""
-    for attr in _IMAGE_SRC_ATTRS:
-        raw = el.get(attr)
-        if isinstance(raw, list):
-            raw = raw[0] if raw else ""
-        raw = (raw or "").strip()
-        if not raw or raw.startswith(("data:", "blob:", "javascript:")):
-            continue
-        url = urljoin(base_url, raw) if base_url else raw
-        if urlparse(url).scheme not in ("http", "https") or urlparse(url).path.lower().endswith(".svg"):
-            continue
-        return url
-    return ""
-
-
-def _is_decoration(url: str, el) -> bool:
-    """A site's own chrome — template images, icons, smilies, a GIF without a picture's size — not a picture of the page."""
-    path = urlparse(url).path
-    if _DECORATION_PATH.search(path) or _DECORATION_NAME.search(path):
-        return True
-    if path.lower().endswith(".gif"):
-        # Animated ad banners and badges; a GIF that is the page's picture says its size.
-        try:
-            w = int(str(el.get("width") or "0").rstrip("px") or 0)
-        except ValueError:
-            w = 0
-        return w < 200
-    return False
-
-
-def _is_tiny(el) -> bool:
-    """An icon-sized image by its own attributes (a page's images with no size attributes are kept)."""
-    try:
-        w, h = int(str(el.get("width") or "").rstrip("px") or 0), int(str(el.get("height") or "").rstrip("px") or 0)
-    except ValueError:
-        return False
-    return (0 < w <= 48) or (0 < h <= 48)
-
-
-def readable_paragraphs(html: str, base_url: str = "") -> Tuple[str, List[str], List[Dict[str, Any]]]:
-    """A page's title, readable text as paragraphs, and its images.
-
-    Headings marked "#"; navigation, scripts and forms dropped. An image is a
-    paragraph of its own where it sits — "[image 3]" or "[image 3: alt]" — and
-    an entry {n, url, alt} in the image list, which web_images fetches by number.
-    """
-    from bs4 import BeautifulSoup, Comment
-    soup = BeautifulSoup(html or "", "html.parser")
-    title = re.sub(r"\s+", " ", soup.title.get_text()).strip() if soup.title else ""
-    for tag in soup(_DROP):
-        tag.decompose()
-    body = soup.body or soup
-    out: List[str] = []
-    images: List[Dict[str, Any]] = []
-    seen_urls: Dict[str, int] = {}
-    markers = 0
-    buf: List[str] = []
-
-    def flush() -> None:
-        text = re.sub(r"\s+", " ", "".join(buf)).strip()
-        buf.clear()
-        if len(text) >= 2 and not (out and out[-1].lstrip("# ") == text):
-            out.append(text)
-
-    def image(el) -> None:
-        nonlocal markers
-        url = _image_source(el, base_url)
-        if not url or _is_tiny(el) or _is_decoration(url, el) or url in seen_urls:
-            return
-        alt = re.sub(r"\s+", " ", str(el.get("alt") or el.get("title") or "")).strip()[:120]
-        images.append({"n": len(images) + 1, "url": url, "alt": alt})
-        seen_urls[url] = len(images)
-        out.append(f"[image {len(images)}: {alt}]" if alt else f"[image {len(images)}]")
-        markers += 1
-
-    # One pass in document order (2026-10-25). Problem: only <p>/<li>/<td>… were read, so a page
-    #   written as text and <br>s straight inside a <div> (its whole text)
-    #   came back as the site's menus and ads, and the model said the page had no text.
-    # Fix: inline tags are transparent, <br> and every block tag end a paragraph, a picture is its
-    #   own paragraph where it sits; headings keep their "#".
-    def visit(node) -> None:
-        for child in node.children:
-            name = getattr(child, "name", None)
-            if name is None:
-                if not isinstance(child, Comment):
-                    buf.append(str(child))
-            elif name == "br":
-                flush()
-            elif name == "img":
-                flush()
-                image(child)
-            elif name in _INLINE:
-                visit(child)
-            elif re.fullmatch(r"h[1-6]", name):
-                flush()
-                text = re.sub(r"\s+", " ", child.get_text(" ", strip=True)).strip()
-                if len(text) >= 2:
-                    out.append(f"# {text}")
-                for img in child.find_all("img"):
-                    image(img)
-            else:
-                flush()
-                visit(child)
-                flush()
-
-    try:
-        visit(body)
-        flush()
-    except RecursionError:  # a pathologically deep page: its lines, as the fallback below
-        out, markers = [], 0
-    if len(out) - markers < 3:
-        lines = [re.sub(r"\s+", " ", line).strip() for line in body.get_text("\n").split("\n")]
-        out = [line for line in lines if len(line) >= 2] + [p for p in out if p.startswith("[image ")]
-    return title, out, images
-
-
-def image_format(data: bytes) -> Optional[str]:
-    """The image format the bytes' own header names: JPEG, PNG, GIF or WEBP; None for anything else."""
-    if data[:3] == b"\xff\xd8\xff":
-        return "JPEG"
-    if data[:8] == b"\x89PNG\r\n\x1a\n":
-        return "PNG"
-    if data[:6] in (b"GIF87a", b"GIF89a"):
-        return "GIF"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "WEBP"
-    return None
-
-
-#: What jpeg_frame answers when it finds no frame header: three components, 4:2:0.
-_DEFAULT_SAMPLING = ((2, 2), (1, 1), (1, 1))
-
-
-def jpeg_frame(data: bytes) -> Tuple[Optional[int], Tuple[Tuple[int, int], ...]]:
-    """A JPEG's first SOF marker (0xC0 baseline, 0xC2 progressive…) and each component's (H, V)
-    sampling factors, from the markers before the first scan; (None, 4:2:0) when none is found."""
-    i = 2
-    while i + 9 < len(data):
-        if data[i] != 0xFF:
-            return None, _DEFAULT_SAMPLING
-        marker = data[i + 1]
-        if marker == 0xFF:
-            i += 1
-            continue
-        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
-            i += 2
-            continue
-        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
-            count = data[i + 9]
-            factors = tuple((data[i + 11 + 3 * c] >> 4, data[i + 11 + 3 * c] & 0x0F) for c in range(count)
-                            if i + 11 + 3 * c < len(data))
-            return marker, (factors if len(factors) == count and all(h and v for h, v in factors) else _DEFAULT_SAMPLING)
-        if marker == 0xDA:
-            return None, _DEFAULT_SAMPLING
-        i += 2 + int.from_bytes(data[i + 2:i + 4], "big")
-    return None, _DEFAULT_SAMPLING
-
-
-def samples_per_pixel(sampling: Tuple[Tuple[int, int], ...]) -> float:
-    """Coefficient samples per full-size pixel: Σ(Hi·Vi) / (Hmax·Vmax)."""
-    hmax, vmax = max(h for h, _ in sampling), max(v for _, v in sampling)
-    return sum(h * v for h, v in sampling) / (hmax * vmax)
-
-
-def decode_cost(fmt: str, has_alpha: bool, full: Tuple[int, int], decoded: Tuple[int, int],
-                progressive: bool = False, sampling: Tuple[Tuple[int, int], ...] = _DEFAULT_SAMPLING) -> int:
-    """Estimated peak bytes shrink_image takes for an image: DECODE_BYTES_PER_PIXEL at the size it
-    decodes to (a JPEG's drafted size), plus a progressive JPEG's full-size coefficients."""
-    per_pixel = DECODE_BYTES_PER_PIXEL[(fmt, has_alpha and fmt != "JPEG")]
-    cost = per_pixel * decoded[0] * decoded[1]
-    if fmt == "JPEG" and progressive:
-        cost += DECODE_BYTES_PER_COEFFICIENT_SAMPLE * samples_per_pixel(sampling) * full[0] * full[1]
-    return int(cost)
-
-
-def jpeg_draft_target(full: Tuple[int, int], max_side: int) -> Tuple[int, int]:
-    """The size shrink_image drafts a JPEG to: the thumbnail's real target, each side scaled alike."""
-    k = min(1.0, max_side / max(full))
-    return max(1, math.ceil(full[0] * k)), max(1, math.ceil(full[1] * k))
-
-
-def image_decode_cost(data: bytes, max_side: int = IMAGE_MAX_SIDE) -> int:
-    """decode_cost of `data` as shrink_image will decode it, read from its header alone (nothing is
-    decoded). Raises WebError for what shrink_image would refuse anyway — not a header-named format,
-    unreadable, over its pixel or scan cap, or over MAX_DECODE_BYTES — so a doomed image never waits
-    in the decode queue."""
-    fmt = image_format(data)
-    if fmt is None:
-        raise WebError("not a JPEG, PNG, GIF or WebP image")
-    try:
-        from PIL import Image
-        with Image.open(io.BytesIO(data), formats=[fmt]) as im:
-            full = im.size
-            limit = MAX_IMAGE_PIXELS if fmt == "JPEG" else MAX_UNDRAFTED_PIXELS
-            if full[0] * full[1] > limit:
-                raise WebError(f"the image is {full[0]}×{full[1]} pixels, over the {limit:,} limit for {fmt}")
-            has_alpha = im.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in im.info
-            if fmt != "JPEG":
-                cost = decode_cost(fmt, has_alpha, full, full)
-            else:
-                scans = data.count(b"\xff\xda")
-                if scans > MAX_JPEG_SCANS:
-                    raise WebError(f"the JPEG has more than {MAX_JPEG_SCANS} scans")
-                sof, sampling = jpeg_frame(data)
-                im.draft("RGB", jpeg_draft_target(full, max_side))
-                cost = decode_cost(fmt, has_alpha, full, im.size, sof in (0xC2, 0xC6, 0xCA) or scans > 1, sampling)
-    except WebError:
-        raise
-    except Exception as exc:  # noqa: BLE001 — unreadable: refused, as shrink_image would
-        raise WebError(f"the {fmt} image could not be read") from exc
-    if cost > MAX_DECODE_BYTES:
-        raise WebError(f"decoding the {fmt} image would take ~{cost // (1024 * 1024)} MB")
-    return cost
-
-
-def shrink_image(data: bytes, content_type: str, max_side: int = IMAGE_MAX_SIDE) -> Tuple[bytes, str]:
-    """An image small enough to live inline in a chapter: at most `max_side` (IMAGE_MAX_SIDE) on its longest side, as JPEG.
-
-    Returns (bytes, mime type); raises WebError for anything else.
-
-    Problem: a fetched "image" is whatever the remote server sent. The old
-    fallback handed bytes Pillow refused to ffmpeg's `-i pipe:0`, which reads
-    a playlist or DASH manifest and fetches the addresses inside it — from the
-    API server, past the browser's private-address check.
-    Root Cause: the decoder was chosen by trying, not by the data's format.
-    Fix: the bytes' own header picks one of four formats, Pillow opens only
-    that format, the pixel count is checked before decoding, and anything else
-    is refused. No external decoder, no bytes passed through as they came.
-    (`content_type` is the server's claim and decides nothing.)
-    """
-    fmt = image_format(data)
-    if fmt is None:
-        raise WebError("not a JPEG, PNG, GIF or WebP image")
-    try:
-        from PIL import Image, ImageOps
-    except ImportError as exc:
-        raise WebError("the server has no image resizer (install Pillow)") from exc
-    try:
-        with Image.open(io.BytesIO(data), formats=[fmt]) as im:
-            # Problem: a ~150 KB solid-colour 6300x6300 PNG decoded to ~160 MB,
-            #   four at once, under the 40-megapixel cap.
-            # Root Cause: only JPEG can be scaled down while it decodes
-            #   (draft); PNG, GIF and WebP always decode at full size.
-            # Fix: those formats get the lower MAX_UNDRAFTED_PIXELS cap.
-            limit = MAX_IMAGE_PIXELS if fmt == "JPEG" else MAX_UNDRAFTED_PIXELS
-            if im.size[0] * im.size[1] > limit:
-                raise WebError(f"the image is {im.size[0]}×{im.size[1]} pixels, over the {limit:,} limit for {fmt}")
-            # Problem: under that cap, decodes still took far more than a
-            #   pixel count suggests — measured, WebP ~16 bytes a pixel, PNG ~6
-            #   (~10 with alpha), a progressive JPEG its full-size coefficients
-            #   — and a JPEG with thousands of scans held a thread for minutes.
-            # Root Cause: the cost depends on the format, alpha, the size the
-            #   image decodes to and, for JPEG, how it was encoded.
-            # Fix: estimate the peak from the header with the measured table
-            #   (decode_cost) against MAX_DECODE_BYTES, and count a JPEG's
-            #   scans (SOS markers; 0xFF in entropy-coded data is always
-            #   stuffed, so 0xFFDA is a marker).
-            full = im.size
-            has_alpha = im.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in im.info
-            progressive, sampling = False, _DEFAULT_SAMPLING
-            if fmt == "JPEG":
-                scans = data.count(b"\xff\xda")
-                if scans > MAX_JPEG_SCANS:
-                    raise WebError(f"the JPEG has more than {MAX_JPEG_SCANS} scans")
-                sof, sampling = jpeg_frame(data)
-                progressive = sof in (0xC2, 0xC6, 0xCA) or scans > 1
-            if getattr(im, "n_frames", 1) > 1:
-                im.seek(0)
-            # Problem: a large JPEG was decoded and copied at full size, and a
-            #   wide one (20000x2000) drafted barely at all.
-            # Root Cause: exif_transpose ran before thumbnail; and draft was
-            #   given a square target, which a wide image already "fits" at
-            #   almost full scale.
-            # Fix: draft to the thumbnail's real target (each side scaled by
-            #   max_side / the longest side), thumbnail, THEN transpose the
-            #   small result — the bound is square, so a quarter turn cannot
-            #   push it past max_side.
-            if fmt == "JPEG":
-                im.draft("RGB", jpeg_draft_target(full, max_side))
-            need = decode_cost(fmt, has_alpha, full, im.size, progressive, sampling)
-            if need > MAX_DECODE_BYTES:
-                raise WebError(f"decoding the {fmt} image would take ~{need // (1024 * 1024)} MB")
-            # Pillow shrinks palette and 1-bit images with nearest-neighbour (aliased): give them colour first.
-            if im.mode in ("P", "PA", "1"):
-                im = im.convert("RGBA" if has_alpha else "RGB")
-            im.thumbnail((max_side, max_side))
-            im = ImageOps.exif_transpose(im)
-            if im.mode in ("RGBA", "LA", "P", "PA"):
-                rgba = im.convert("RGBA")
-                flat = Image.new("RGB", im.size, (255, 255, 255))
-                flat.paste(rgba, mask=rgba.split()[-1])
-                im = flat
-            elif im.mode != "RGB":
-                im = im.convert("RGB")
-            buf = io.BytesIO()
-            im.save(buf, "JPEG", quality=85, optimize=True)
-            return buf.getvalue(), "image/jpeg"
-    except WebError:
-        raise
-    except Exception as exc:  # noqa: BLE001 — a broken or hostile file: refused, never passed on
-        raise WebError(f"the {fmt} image could not be read") from exc
-
-
-_CHROME_NAME = re.compile(r"(?:site|page|main|top|global|mw|vector)?[-_]?(?:nav|navbar|navigation|menu|header|footer|sidebar|banner|"
-                          r"breadcrumbs?|toolbar|panel|sitenotice|site-notice|cookies?|share|social)(?:[-_](?:menu|bar|container|wrapper|inner|links?|area))?",
-                          re.I)
-_CHROME_ROLES = ("navigation", "banner", "contentinfo", "complementary", "menu", "menubar")
-_CONTENT_IDS = ("content", "main", "main-content", "maincontent", "mw-content-text", "bodycontent", "article", "chapter", "chaptercontent")
-
-
-def _in_chrome(a) -> bool:
-    """Whether a link sits in the page's menus, banners or sidebars rather than its content.
-
-    By tag, role, or an id/class that IS such a name (a class merely
-    containing "header" — Wikipedia's <html> carries dozens — is not); the
-    walk stops at the content's own container (main, article, #content).
-    """
-    for tag in a.parents:
-        name = getattr(tag, "name", None)
-        if name in (None, "html", "body", "[document]"):
-            return False
-        attrs = tag.attrs or {}
-        if name in ("main", "article") or attrs.get("role") == "main" or str(attrs.get("id") or "").lower() in _CONTENT_IDS:
-            return False
-        if name in ("nav", "header", "footer", "aside") or attrs.get("role") in _CHROME_ROLES:
-            return True
-        if any(_CHROME_NAME.fullmatch(str(n)) for n in [attrs.get("id") or "", *(attrs.get("class") or [])] if n):
-            return True
-    return False
-
-
-def page_links(html: str, base_url: str) -> List[Dict[str, Any]]:
-    """The page's links: {n, url, text, sameSite, chrome}. Absolute http(s) only, fragment-free, each once.
-
-    The body's own links come first, in page order; those in its navigation,
-    header, footer and sidebars (`chrome`) after them — on a table of
-    contents the chapter links must not sit behind a site menu.
-    """
-    from bs4 import BeautifulSoup
-    soup = BeautifulSoup(html or "", "html.parser")
-    base_host = (urlparse(base_url).hostname or "").lower()
-    base_site = ".".join(base_host.split(".")[-2:])
-    out: List[Dict[str, Any]] = []
-    seen = {base_url.split("#")[0]}
-    for a in soup.find_all("a", href=True):
-        href = str(a.get("href") or "").strip()
-        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
-            continue
-        url = urljoin(base_url, href).split("#")[0]
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname or url in seen:
-            continue
-        seen.add(url)
-        text = re.sub(r"\s+", " ", a.get_text(" ", strip=True) or a.get("title") or "").strip()[:80]
-        host = parsed.hostname.lower()
-        chrome = not text or _in_chrome(a)
-        out.append({"url": url, "text": text, "sameSite": host == base_host or host.endswith("." + base_site) or host == base_site, "chrome": chrome})
-    ordered = [l for l in out if not l["chrome"]] + [l for l in out if l["chrome"]]
-    return [{"n": i + 1, **l} for i, l in enumerate(ordered[:MAX_PAGE_LINKS])]
-
-
-_BOT_CHECK_MARKERS = ("cf-browser-verification", "challenge-platform", "cf_chl_", "just a moment...", "attention required! | cloudflare",
-                      "verify you are human", "ddos-guard", "please enable cookies", "checking your browser", "are you a robot",
-                      "g-recaptcha", "h-captcha", "hcaptcha.com", "unusual traffic")
-
-
-def is_bot_check(html: str, paragraphs: List[str]) -> bool:
-    """A site's bot check (Cloudflare, DDoS-Guard, a captcha) instead of the page: little text and a check's markers."""
-    low = (html or "").lower()
-    if not any(m in low for m in _BOT_CHECK_MARKERS):
-        return False
-    return sum(len(p) for p in paragraphs) < 1500
-
-
-def _unwrap_redirect(href: str) -> str:
-    if href.startswith("//"):
-        href = "https:" + href
-    parsed = urlparse(href)
-    if parsed.netloc.endswith("duckduckgo.com") and parsed.path.startswith("/l/"):
-        target = parse_qs(parsed.query).get("uddg", [""])[0]
-        return unquote(target) if target else href
-    return href
-
-
-def is_challenge_page(html: str) -> bool:
-    """A search engine's bot check instead of results."""
-    low = (html or "").lower()
-    return "anomaly-modal" in low or "please complete the following challenge" in low or "unusual traffic" in low
-
-
-def parse_search_results(html: str, limit: int) -> List[Dict[str, str]]:
-    """DuckDuckGo results — the lite page's table, or the html page's blocks: title, real URL (redirect unwrapped), snippet. Ads skipped."""
-    from bs4 import BeautifulSoup
-    soup = BeautifulSoup(html or "", "html.parser")
-    results: List[Dict[str, str]] = []
-
-    def add(link, snippet_text: str) -> bool:
-        href = _unwrap_redirect(link.get("href") or "")
-        if not href.startswith(("http://", "https://")) or urlparse(href).netloc.endswith("duckduckgo.com"):
-            return False
-        results.append({"title": re.sub(r"\s+", " ", link.get_text(" ", strip=True)), "url": href,
-                        "snippet": re.sub(r"\s+", " ", snippet_text).strip()})
-        return len(results) >= limit
-
-    for link in soup.select("a.result-link"):
-        row = link.find_parent("tr")
-        if row is not None and "result-sponsored" in (row.get("class") or []):
-            continue
-        snippet = ""
-        sibling = row.find_next_sibling("tr") if row is not None else None
-        while sibling is not None and not sibling.select_one("a.result-link"):
-            cell = sibling.select_one("td.result-snippet")
-            if cell is not None:
-                snippet = cell.get_text(" ", strip=True)
-                break
-            sibling = sibling.find_next_sibling("tr")
-        if add(link, snippet):
-            return results
-    for block in soup.select("div.result"):
-        if "result--ad" in (block.get("class") or []):
-            continue
-        link = block.select_one("a.result__a")
-        snippet = block.select_one(".result__snippet")
-        if link is not None and add(link, snippet.get_text(" ", strip=True) if snippet else ""):
-            return results
-    return results
-
-
 # ── The browser ──────────────────────────────────────────────────────────────
 
 class _Browser:
@@ -565,6 +109,7 @@ class _Browser:
         self.user_agent: Optional[str] = None
         self._lock = asyncio.Lock()
         self._resolved: Dict[str, bool] = {}
+        self._lan_resolved: Dict[str, bool] = {}
         self._host_locks: Dict[str, asyncio.Lock] = {}
         self._host_last: Dict[str, float] = {}
 
@@ -592,10 +137,13 @@ class _Browser:
                 logger.info("Web browser started: Chromium %s%s", self._browser.version, f", via {WEB_PROXY}" if WEB_PROXY else "")
             return self._browser
 
-    async def host_blocked(self, host: str) -> bool:
-        """Does `host` resolve to an address the agent must not reach? Fail closed; cached per host."""
+    async def host_blocked(self, host: str, port: Optional[int] = None, lan: LanHosts = frozenset()) -> bool:
+        """Does `host` resolve to an address the agent must not reach? Fail closed; cached per host.
+        A host:port in `lan` (the user's own links) may be a LAN address, not loopback or link-local."""
         if not host:
             return True
+        if (host, port) in lan:
+            return await self._lan_blocked(host)
         if host in self._resolved:
             return self._resolved[host]
         try:
@@ -608,20 +156,41 @@ class _Browser:
         self._resolved[host] = blocked
         return blocked
 
-    async def page_html(self, url: str) -> Tuple[str, str]:
-        """Visit `url` in a fresh context; the final URL and the page's HTML."""
+    async def _lan_blocked(self, host: str) -> bool:
+        if host in self._lan_resolved:
+            return self._lan_resolved[host]
+        try:
+            infos = await asyncio.to_thread(socket.getaddrinfo, host, None)
+            blocked = not infos or not all(paste_address_allowed(info[4][0], named=True) for info in infos)
+        except (socket.gaierror, ValueError, OSError):
+            blocked = True
+        if len(self._lan_resolved) > 256:
+            self._lan_resolved.clear()
+        self._lan_resolved[host] = blocked
+        return blocked
+
+    async def page_html(self, url: str, lan: LanHosts = frozenset(), frames: bool = True) -> Tuple[str, str]:
+        """Visit `url` in a fresh context; the final URL and the page's HTML (or, with `frames`, the HTML of
+        the same-origin frame that holds a thin page's content: content_frame)."""
         await self.host_turn((urlparse(url).hostname or "").lower())
         browser = await self.get()
         context = await browser.new_context(user_agent=self.user_agent, locale="en-US", viewport={"width": 1280, "height": 900},
                                             accept_downloads=False, service_workers="block", java_script_enabled=True)
+        open_lan = set(lan)
         try:
             async def guard(route):
                 req = route.request
                 parsed = urlparse(req.url)
                 if parsed.scheme in ("data", "blob", "about"):
                     return await route.continue_()
-                if parsed.scheme not in ("http", "https") or req.resource_type in BLOCKED_RESOURCES or await self.host_blocked(parsed.hostname or ""):
+                key = host_port(req.url)
+                if open_lan and _is_main_navigation(req) and key not in open_lan:
+                    open_lan.clear()   # the page left the user's LAN host: what it loads next gets no LAN access
+                if parsed.scheme not in ("http", "https") or req.resource_type in BLOCKED_RESOURCES or await self.host_blocked(*key, lan=frozenset(open_lan)):
                     return await route.abort("blockedbyclient")
+                auth = WEB_LAN_CREDENTIALS.get(key) if key in open_lan else None
+                if auth:
+                    return await route.continue_(headers={**req.headers, "authorization": auth})
                 await route.continue_()
             await context.route("**/*", guard)
             page = await context.new_page()
@@ -630,7 +199,16 @@ class _Browser:
             except Exception as exc:  # noqa: BLE001 — worded for the model below
                 raise WebError(f"the page could not be loaded ({str(exc).splitlines()[0][:200]})")
             await asyncio.sleep(SETTLE_SECONDS)
-            return page.url, await _stable_content(page)
+            html = await _stable_content(page)
+            # The URL is read with the snapshot, before the frames are awaited: a navigation that lands
+            # while a frame is read must not label this HTML with the next page's address.
+            final_url = page.url
+            framed = await _same_origin_frames(page) if frames else []
+            if not framed:
+                return final_url, html
+            # Scoring the page against its frames parses each of them: in a worker thread, like the
+            # parse in web_read, with the context still open until it returns.
+            return await asyncio.to_thread(content_frame, final_url, html, framed)
         finally:
             await context.close()
 
@@ -646,6 +224,24 @@ async def _stable_content(page, attempts: int = 3, delay: float = 0.3) -> str:
                 raise
             await asyncio.sleep(delay)
     return ""
+
+
+async def _same_origin_frames(page) -> List[Tuple[str, str]]:
+    """The URL and HTML of each frame directly inside the page that has the page's own origin."""
+    origin = _origin(page.url)
+    out: List[Tuple[str, str]] = []
+    for frame in getattr(page, "frames", None) or []:
+        if frame.parent_frame is None or frame.parent_frame.parent_frame is not None or _origin(frame.url) != origin:
+            continue
+        try:
+            out.append((frame.url, await frame.content()))
+        except Exception:  # noqa: BLE001 — a frame gone or still navigating is not read
+            continue
+    return out
+
+
+def _origin(url: str) -> Tuple[str, str, Optional[int]]:
+    return (urlparse(url or "").scheme.lower(),) + host_port(url)
 
 
 _browser = _Browser()
@@ -668,33 +264,96 @@ def _slot(username: str) -> asyncio.Semaphore:
     return _user_slots[username]
 
 
-async def _check_url(url: str) -> str:
+def _is_main_navigation(req: Any) -> bool:
+    """Is this request a navigation of the page's main frame (a redirect or a script's location change)?"""
+    try:
+        return bool(req.is_navigation_request()) and req.frame.parent_frame is None
+    except Exception:  # noqa: BLE001 — a request with no frame (a service worker's) is not a navigation
+        return False
+
+
+def host_port(url: str) -> Tuple[str, Optional[int]]:
+    """An address's host (lowercase) and port (its scheme's default when none is written)."""
+    parsed = urlparse(url or "")
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    return (parsed.hostname or "").lower(), port or _DEFAULT_PORTS.get(parsed.scheme.lower())
+
+
+#: The accounts whose own links may open a LAN page (comma-separated usernames). Empty by default.
+WEB_LAN_LINK_USERS = frozenset(u.strip() for u in (os.getenv("WEB_LAN_LINK_USERS") or "").split(",") if u.strip())
+
+
+def user_lan_hosts(username: str, urls: List[str]) -> LanHosts:
+    """The host:ports of the links the user wrote, which may open a LAN page (and only those);
+    nothing for an account not named in WEB_LAN_LINK_USERS, and nothing through WEB_PROXY: the
+    proxy resolves the name itself, so a check made here would not bind where the request (and
+    its credentials) goes."""
+    if username not in WEB_LAN_LINK_USERS:
+        return frozenset()
+    if WEB_PROXY:
+        _warn_once("WEB_LAN_LINK_USERS is ignored while WEB_PROXY is set: the proxy resolves the names itself")
+        return frozenset()
+    return frozenset(host_port(u) for u in urls if re.match(r"^https?://", u or "", re.I) and host_port(u)[0])
+
+
+def _parse_lan_credentials(raw: str) -> Dict[Tuple[str, Optional[int]], str]:
+    """WEB_LAN_CREDENTIALS ("user:password@host:port", comma-separated) as {(host, port): Basic header}.
+    Sent only to that host:port, and only while the user's own link opened it."""
+    out: Dict[Tuple[str, Optional[int]], str] = {}
+    for item in (raw or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        userinfo, at, hostpart = item.rpartition("@")
+        key = host_port("http://" + hostpart) if at and ":" in userinfo else ("", None)
+        if not key[0]:
+            logger.warning("WEB_LAN_CREDENTIALS: an entry is not user:password@host[:port]; ignored")
+            continue
+        out[key] = "Basic " + base64.b64encode(userinfo.encode("utf-8")).decode("ascii")
+    return out
+
+
+WEB_LAN_CREDENTIALS = _parse_lan_credentials(os.getenv("WEB_LAN_CREDENTIALS") or "")
+
+
+async def _check_url(url: str, lan: LanHosts = frozenset()) -> str:
     url = (url or "").strip()
     if not re.match(r"^https?://", url, re.I):
         url = "https://" + url if url and "://" not in url else url
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise WebError("only http and https addresses can be read")
-    if await _browser.host_blocked(parsed.hostname):
+    if await _browser.host_blocked(*host_port(url), lan=lan):
         raise WebError(f"{parsed.hostname} is not on the public internet (or could not be resolved)")
     return url
 
 
-async def web_read(username: str, url: str) -> Dict[str, Any]:
-    """A page's title, final URL and readable paragraphs; cached for ten minutes."""
-    url = await _check_url(url)
+async def web_read(username: str, url: str, lan: LanHosts = frozenset()) -> Dict[str, Any]:
+    """A page's title, final URL and readable paragraphs; cached for ten minutes. `lan`: the host:ports
+    of the user's own links, which may be LAN addresses."""
+    url = await _check_url(url, lan)
     now = time.monotonic()
     hit = _page_cache.get(url)
     if hit and now - hit[0] < PAGE_CACHE_SECONDS:
         return hit[1]
     async with _slot(username):
-        final_url, html = await _browser.page_html(url)
-    title, paragraphs, images = readable_paragraphs(html, final_url)
+        # Problem: a public page read in the same turn could send requests (an <img>, a submitted form)
+        #   to the user's LAN host with its credentials. Fix: only the page being visited is opened.
+        final_url, html = await _browser.page_html(url, lan & {host_port(url)})
+    # Problem: each parse of a large page (two here, more in page_html's content_frame) held the
+    #   event loop for 0.2-0.8 s, and with it every stream and every run's step dispatch.
+    # Root Cause: readable_paragraphs and page_links are synchronous html.parser passes.
+    # Fix: they run in a worker thread; the bot check and the cache stay on the loop.
+    title, paragraphs, images = await asyncio.to_thread(readable_paragraphs, html, final_url)
     if is_bot_check(html, paragraphs):
         # Reported, never bypassed (attachments_and_web.md §2): the check page is not the page.
         raise WebError(f"{urlparse(final_url).hostname} answered with a bot check (a verification page) instead of the page; "
                        "it was not bypassed. Tell the user; they can open it in their own browser, or paste the text.")
-    page = {"url": final_url, "title": title, "paragraphs": paragraphs, "images": images, "links": page_links(html, final_url)}
+    links = await asyncio.to_thread(page_links, html, final_url)
+    page = {"url": final_url, "title": title, "paragraphs": paragraphs, "images": images, "links": links}
     _page_cache[url] = (now, page)
     _page_cache.move_to_end(url)
     while len(_page_cache) > PAGE_CACHE_ENTRIES:
@@ -703,55 +362,82 @@ async def web_read(username: str, url: str) -> Dict[str, Any]:
     return page
 
 
-async def _fetch_image(context, url: str, referer: str) -> Tuple[bytes, str]:
+async def _fetch_image(context, url: str, referer: str, lan: LanHosts = frozenset()) -> Tuple[bytes, str]:
     """The bytes of one image through the browser's own request channel (its headers, its proxy; no cookies),
     following at most 5 redirects, each hop checked like a page's requests."""
     for _ in range(6):
         parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or await _browser.host_blocked(parsed.hostname or ""):
+        key = host_port(url)
+        if parsed.scheme not in ("http", "https") or await _browser.host_blocked(*key, lan=lan):
             raise WebError("the image's address is not on the public internet")
-        resp = await context.request.get(url, headers={"Referer": referer, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8"},
+        headers = {"Referer": referer, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8"}
+        if key in lan and WEB_LAN_CREDENTIALS.get(key):
+            headers["Authorization"] = WEB_LAN_CREDENTIALS[key]
+        resp = await context.request.get(url, headers=headers,
                                          max_redirects=0, timeout=NAV_TIMEOUT_MS)
-        if resp.status in (301, 302, 303, 307, 308) and resp.headers.get("location"):
-            url = urljoin(url, resp.headers["location"])
-            continue
-        if resp.status >= 400:
-            raise WebError(f"the image could not be fetched (HTTP {resp.status})")
-        ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
-        data = await resp.body()
-        if len(data) > MAX_IMAGE_BYTES:
-            raise WebError(f"the image is larger than {MAX_IMAGE_BYTES // (1024 * 1024)} MB")
-        if not ctype.startswith("image/") and data[:4] not in (b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1", b"\x89PNG", b"GIF8", b"RIFF"):
-            raise WebError(f"the address did not return an image ({ctype or 'no content type'})")
-        return data, ctype
+        try:
+            if resp.status in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                url = urljoin(url, resp.headers["location"])
+                continue
+            if resp.status >= 400:
+                raise WebError(f"the image could not be fetched (HTTP {resp.status})")
+            ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+            length = (resp.headers.get("content-length") or "").strip()
+            if length.isdigit() and int(length) > MAX_IMAGE_BYTES:
+                raise WebError(f"the image is larger than {MAX_IMAGE_BYTES // (1024 * 1024)} MB")
+            data = await resp.body()
+            if len(data) > MAX_IMAGE_BYTES:
+                raise WebError(f"the image is larger than {MAX_IMAGE_BYTES // (1024 * 1024)} MB")
+            if not ctype.startswith("image/") and data[:4] not in (b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1", b"\x89PNG", b"GIF8", b"RIFF"):
+                raise WebError(f"the address did not return an image ({ctype or 'no content type'})")
+            return data, ctype
+        finally:
+            dispose = getattr(resp, "dispose", None)
+            if callable(dispose):
+                await dispose()
     raise WebError("the image's address redirects too many times")
 
 
-async def web_images(username: str, url: str, numbers: List[int]) -> List[Dict[str, Any]]:
+def _data_url(data: bytes, mime: str) -> str:
+    return f"data:{mime};base64,{base64.b64encode(data).decode()}"
+
+
+@contextlib.asynccontextmanager
+async def _image_context():
+    """A fresh browser context for fetching images through its request channel, closed on the way out."""
+    browser = await _browser.get()
+    context = await browser.new_context(user_agent=_browser.user_agent, locale="en-US", accept_downloads=False)
+    try:
+        yield context
+    finally:
+        await context.close()
+
+
+async def _fetched_small(context, url: str, referer: str, lan: LanHosts, max_side: int, animate: bool) -> Dict[str, Any]:
+    """One image fetched (_fetch_image) and shrunk: {dataUrl, bytes}, or {error} with the reason, worded for the model."""
+    try:
+        data, ctype = await _fetch_image(context, url, referer, lan)
+        small, mime = await asyncio.to_thread(shrink_image, data, ctype, max_side, animate)
+        return {"dataUrl": _data_url(small, mime), "bytes": len(small)}
+    except WebError as exc:
+        return {"error": str(exc)}
+    except Exception as exc:  # noqa: BLE001 — a network failure on one image is that image's to report
+        return {"error": f"the image could not be fetched ({str(exc).splitlines()[0][:120]})"}
+
+
+async def web_images(username: str, url: str, numbers: List[int], lan: LanHosts = frozenset()) -> List[Dict[str, Any]]:
     """Images of a page by their number in its web_read, fetched and shrunk, as data URLs: one entry per number asked."""
-    page = await web_read(username, url)
+    page = await web_read(username, url, lan)
     by_n = {img["n"]: img for img in page.get("images") or []}
     out: List[Dict[str, Any]] = []
-    async with _slot(username):
-        browser = await _browser.get()
-        context = await browser.new_context(user_agent=_browser.user_agent, locale="en-US", accept_downloads=False)
-        try:
-            for n in numbers[:MAX_IMAGES_PER_CALL]:
-                img = by_n.get(n)
-                if img is None:
-                    out.append({"n": n, "error": f"the page has no image {n} (it has {len(by_n)})"})
-                    continue
-                try:
-                    data, ctype = await _fetch_image(context, img["url"], page["url"])
-                    small, mime = await asyncio.to_thread(shrink_image, data, ctype)
-                    out.append({"n": n, "alt": img.get("alt") or "", "dataUrl": f"data:{mime};base64,{base64.b64encode(small).decode()}",
-                                "bytes": len(small)})
-                except WebError as exc:
-                    out.append({"n": n, "error": str(exc)})
-                except Exception as exc:  # noqa: BLE001 — a network failure on one image is that image's to report
-                    out.append({"n": n, "error": f"the image could not be fetched ({str(exc).splitlines()[0][:120]})"})
-        finally:
-            await context.close()
+    async with _slot(username), _image_context() as context:
+        for n in numbers[:MAX_IMAGES_PER_CALL]:
+            img = by_n.get(n)
+            if img is None:
+                out.append({"n": n, "error": f"the page has no image {n} (it has {len(by_n)})"})
+                continue
+            small = await _fetched_small(context, img["url"], page["url"], lan & {host_port(page["url"])}, IMAGE_MAX_SIDE, True)
+            out.append({"n": n, **small} if "error" in small else {"n": n, "alt": img.get("alt") or "", **small})
     logger.info("Web images %s: %d of %d fetched", page["url"], sum(1 for o in out if "dataUrl" in o), len(out))
     return out
 
@@ -776,7 +462,7 @@ async def view_images(username: str, srcs: List[str]) -> List[Dict[str, Any]]:
         if m:
             try:
                 small, mime = await asyncio.to_thread(shrink_image, base64.b64decode(m.group(2)), m.group(1).lower(), VIEW_IMAGE_MAX_SIDE)
-                out[i] = {"dataUrl": f"data:{mime};base64,{base64.b64encode(small).decode()}", "bytes": len(small)}
+                out[i] = {"dataUrl": _data_url(small, mime), "bytes": len(small)}
             except Exception as exc:  # noqa: BLE001 — a broken inline image is that image's to report
                 out[i] = {"error": f"the image could not be read ({str(exc).splitlines()[0][:120] if str(exc) else type(exc).__name__})"}
         elif urlparse(src or "").scheme in ("http", "https"):
@@ -788,22 +474,10 @@ async def view_images(username: str, srcs: List[str]) -> List[Dict[str, Any]]:
             for i in remote:
                 out[i] = {"error": "the image is on the web and the server has no browser to fetch it"}
         else:
-            async with _slot(username):
-                browser = await _browser.get()
-                context = await browser.new_context(user_agent=_browser.user_agent, locale="en-US", accept_downloads=False)
-                try:
-                    for i in remote:
-                        parsed = urlparse(srcs[i])
-                        try:
-                            data, ctype = await _fetch_image(context, srcs[i], f"{parsed.scheme}://{parsed.netloc}/")
-                            small, mime = await asyncio.to_thread(shrink_image, data, ctype, VIEW_IMAGE_MAX_SIDE)
-                            out[i] = {"dataUrl": f"data:{mime};base64,{base64.b64encode(small).decode()}", "bytes": len(small)}
-                        except WebError as exc:
-                            out[i] = {"error": str(exc)}
-                        except Exception as exc:  # noqa: BLE001 — a network failure on one image is that image's to report
-                            out[i] = {"error": f"the image could not be fetched ({str(exc).splitlines()[0][:120]})"}
-                finally:
-                    await context.close()
+            async with _slot(username), _image_context() as context:
+                for i in remote:
+                    parsed = urlparse(srcs[i])
+                    out[i] = await _fetched_small(context, srcs[i], f"{parsed.scheme}://{parsed.netloc}/", frozenset(), VIEW_IMAGE_MAX_SIDE, False)
     logger.info("View images: %d of %d shown", sum(1 for o in out if o and "dataUrl" in o), len(srcs))
     return [o or {"error": "not fetched"} for o in out]
 
@@ -1313,8 +987,8 @@ async def _read_capped(resp) -> bytes:
     encoding = (resp.headers.get("content-encoding") or "").strip().lower()
     if encoding not in ("", "identity"):
         raise PasteRefused(f"Content-Encoding {encoding[:40]}")
-    length = resp.headers.get("content-length")
-    if length and length.isdigit() and int(length) > MAX_IMAGE_BYTES:
+    length = (resp.headers.get("content-length") or "").strip()
+    if length.isdigit() and int(length) > MAX_IMAGE_BYTES:
         raise PasteRefused(f"Content-Length {length} over the cap")
     chunks, total = [], 0
     async for chunk in resp.aiter_raw():
@@ -1521,11 +1195,11 @@ async def _paste_images(srcs: List[str], username: str) -> List[Dict[str, Any]]:
             try:
                 started.set()
                 data = await asyncio.wait_for(_fetch_pasted_image(clients, src), PASTE_IMAGE_DEADLINE_S)
-                estimate = await asyncio.to_thread(image_decode_cost, data)   # refuses a doomed image first
+                estimate = await asyncio.to_thread(image_decode_cost, data, IMAGE_MAX_SIDE, True)   # refuses a doomed image first
                 budget = _decode_budget()
                 cost = await budget.acquire(estimate)
                 try:
-                    decode = asyncio.get_running_loop().run_in_executor(_decoder(), shrink_image, data, "")
+                    decode = asyncio.get_running_loop().run_in_executor(_decoder(), shrink_image, data, "", IMAGE_MAX_SIDE, True)
                 except BaseException:
                     budget.release(cost)
                     raise
@@ -1540,7 +1214,7 @@ async def _paste_images(srcs: List[str], username: str) -> List[Dict[str, Any]]:
             finally:
                 if not handed_off:
                     slots.release()
-            return {"src": src, "dataUrl": f"data:{out_mime};base64,{base64.b64encode(small).decode()}", "bytes": len(small)}
+            return {"src": src, "dataUrl": _data_url(small, out_mime), "bytes": len(small)}
         except asyncio.TimeoutError:
             reason = f"over the {PASTE_IMAGE_DEADLINE_S:.0f} s deadline"
         except Exception as exc:  # noqa: BLE001 — PasteRefused, WebError, network errors: logged, not returned
@@ -1582,7 +1256,7 @@ async def web_search(username: str, query: str, max_results: int = 8) -> List[Di
     if not query:
         raise WebError("the query was empty")
     async with _slot(username):
-        _, html = await _browser.page_html(SEARCH_URL + quote_plus(query))
+        _, html = await _browser.page_html(SEARCH_URL + quote_plus(query), frames=False)
     if is_challenge_page(html):
         raise WebError("the search engine refused this search with a bot check; try again later, or read a page you know the address of")
     results = parse_search_results(html, max(1, min(MAX_SEARCH_RESULTS, int(max_results or 8))))
@@ -1590,50 +1264,7 @@ async def web_search(username: str, query: str, max_results: int = 8) -> List[Di
     return results
 
 
-# ── Endpoints (tabs; server runs call the functions) ─────────────────────────
-
-@router.get("/api/web/status")
-async def status_endpoint(request: Request):
-    get_authenticated_username(request)
-    return {"available": available(), "proxy": bool(WEB_PROXY)}
-
-
-@router.post("/api/web/search")
-async def search_endpoint(request: Request):
-    username = get_authenticated_username(request)
-    body = await request.json()
-    if not available():
-        raise HTTPException(status_code=503, detail="The server has no browser for web access.")
-    try:
-        return {"results": await web_search(username, str(body.get("query") or ""), int(body.get("max_results") or 8))}
-    except WebError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
-
-
-@router.post("/api/web/images")
-async def images_endpoint(request: Request):
-    username = get_authenticated_username(request)
-    body = await request.json()
-    if not available():
-        raise HTTPException(status_code=503, detail="The server has no browser for web access.")
-    numbers = [int(n) for n in (body.get("images") or []) if isinstance(n, (int, float)) and not isinstance(n, bool)]
-    try:
-        return {"images": await web_images(username, str(body.get("url") or ""), numbers)}
-    except WebError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
-
-
-@router.post("/api/web/read")
-async def read_endpoint(request: Request):
-    username = get_authenticated_username(request)
-    body = await request.json()
-    if not available():
-        raise HTTPException(status_code=503, detail="The server has no browser for web access.")
-    try:
-        return {"page": await web_read(username, str(body.get("url") or ""))}
-    except WebError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
-
+# ── The endpoint (the editor's paste; search, read and images are called by server runs) ──
 
 async def run_until_disconnected(work, is_disconnected, poll_s: float = 1.0):
     """Await `work`, cancelling it when the client has gone (the tab closed, a proxy timed out): the

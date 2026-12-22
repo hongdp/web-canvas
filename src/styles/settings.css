@@ -36,3 +36,10 @@
   background-color: var(--accent);
   color: var(--accent-text);
 }
+
+/* The explanatory line under a settings field */
+.form-hint {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  margin: 0.35rem 0 0;
+}

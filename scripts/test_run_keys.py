@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 import server_db
 import server_generation
+import server_run_store
 import server_runs
 import server_secrets
 from test_runs import Scripted, book, request, settle  # noqa: F401 — `book` is a fixture
@@ -78,8 +79,8 @@ def test_a_restart_resumes_with_the_sealed_key(book, monkeypatch):  # noqa: F811
     assert provider.requests[-1]["config"]["apiKey"] == KEY
 
 
-def test_a_key_that_cannot_be_opened_stays_missing():
-    out = server_runs.restored_request({"config": {"apiKeySealed": "not-a-token", "model": "m"}})
+def test_a_key_that_cannot_be_opened_stays_missing(book):  # noqa: F811
+    out = server_run_store.restored_request({"config": {"apiKeySealed": "not-a-token", "model": "m"}})
     assert out["config"] == {"model": "m"}
 
 
@@ -93,18 +94,20 @@ def test_rows_written_before_sealing_are_scrubbed_once(book):  # noqa: F811
         conn.commit()
     finally:
         conn.close()
-    server_runs.ensure_tables()
+    server_run_store.ensure_tables()
     for run_id in ("run-old-done", "run-old-error"):
         cfg = stored(run_id)["config"]
         assert "apiKey" not in cfg and "apiKeySealed" not in cfg
+        # Only the key: the rest of an earlier row is not rewritten (a finished row written now has no history).
+        assert stored(run_id)["history"] == [] and "images" in stored(run_id)
     paused = stored("run-old-paused")
     assert "apiKey" not in paused["config"]
-    assert server_runs.restored_request(paused)["config"]["apiKey"] == KEY
+    assert server_run_store.restored_request(paused)["config"]["apiKey"] == KEY
     # Vacuumed: the old text is not left in the file's free pages.
     with open(server_db.DB_PATH, "rb") as f:
         assert KEY.encode() not in f.read()
     # Idempotent: a second pass changes nothing.
-    server_runs.ensure_tables()
+    server_run_store.ensure_tables()
     assert stored("run-old-paused")["config"]["apiKeySealed"] == paused["config"]["apiKeySealed"]
 
 

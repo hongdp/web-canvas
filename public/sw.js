@@ -12,14 +12,8 @@
 
 const CACHE_NAME = 'web-canvas-shell-v1'
 
-// Resources that form the app shell — cache these on install
-const SHELL_ASSETS = [
-  '/',
-  '/src/main.tsx',
-]
-
 // ── Install: pre-cache nothing critical (Vite handles hashed assets) ──────────
-self.addEventListener('install', (event) => {
+self.addEventListener('install', () => {
   // Skip waiting so the new SW activates immediately
   self.skipWaiting()
 })

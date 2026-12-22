@@ -1,4 +1,4 @@
-"""Port of src/utils/plan.ts — the run's checklist."""
+"""The run's checklist (Python-owned; formerly src/utils/plan.ts)."""
 from typing import Any, Dict, List, Optional, Union
 
 STATUSES = ("pending", "in_progress", "done", "dropped")
@@ -36,22 +36,27 @@ def apply_plan_update(current: List[Dict[str, str]], raw_items: Any, merge: Opti
     by_id = {i["id"]: i for i in current}
     status_only = bool(current) and all(i["id"] in by_id and not i["title"] for i in items)
     if merge or status_only:
-        # A new id with a title is appended (applyPlanUpdate in plan.ts).
+        # A new id with a title is appended.
         for item in items:
             if item["id"] not in by_id and not item["title"]:
-                return f'item "{item["id"]}" is not in the plan; give it a title to add it, or send the whole list'
+                known = ", ".join(f'{i["id"]} ("{i["title"]}")' for i in current)
+                return f'item "{item["id"]}" is not in the plan; give it a title to add it, or send the whole list. The plan\'s items are: {known}'
         out = []
         for i in current:
             update = next((u for u in items if u["id"] == i["id"]), None)
             out.append({**i, "status": update["status"], **({"title": update["title"]} if update["title"] else {})} if update else i)
         return out + [i for i in items if i["id"] not in by_id]
     if any(not i["title"] for i in items):
+        stray = next((i for i in items if not i["title"] and i["id"] not in by_id), None)
+        if current and stray:
+            known = ", ".join(f'{i["id"]} ("{i["title"]}")' for i in current)
+            return f'item "{stray["id"]}" is not in the plan; give it a title to add it, or send the whole list. The plan\'s items are: {known}'
         return "an item has no title"
     return items
 
 
 def previous_turn_plan(messages: List[Dict[str, Any]], assistant_message_id: str) -> Optional[List[Dict[str, str]]]:
-    """Port of previousTurnPlan: the plan the turn before this one left unfinished, or None."""
+    """The plan the turn before this one left unfinished, or None."""
     at = next((n for n, m in enumerate(messages) if m.get("id") == assistant_message_id), -1)
     before = messages if at == -1 else messages[:at]
     prev = next((m for m in reversed(before) if m.get("role") == "assistant"), None)
@@ -72,6 +77,8 @@ def unfinished_plan_items(items: List[Dict[str, str]]) -> List[Dict[str, str]]:
 
 def render_plan(items: List[Dict[str, str]]) -> str:
     done = sum(1 for i in items if i["status"] in ("done", "dropped"))
-    lines = "\n".join(f"{_MARK[i['status']]} {i['title']}" for i in items)
+    # Each item's id is shown: status updates and plan_done name items by it, and a plan sent
+    # without ids got ones the model never saw (p1, p2…) — it guessed "ch9" and was refused.
+    lines = "\n".join(f"{_MARK[i['status']]} [{i['id']}] {i['title']}" for i in items)
     nxt = next_plan_item(items)
     return f"PLAN ({done}/{len(items)} done):\n{lines}" + (f"\nNext: {nxt['title']}" if nxt else "\nAll items are done.")

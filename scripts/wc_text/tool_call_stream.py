@@ -1,4 +1,4 @@
-"""Port of src/utils/toolCallStream.ts — reading a tool call while it arrives."""
+"""Reading a tool call while it arrives (Python-owned; formerly src/utils/toolCallStream.ts)."""
 import json
 from typing import Any, Dict, List, Optional
 

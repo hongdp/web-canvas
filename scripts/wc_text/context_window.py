@@ -1,4 +1,4 @@
-"""Port of src/utils/contextWindow.ts — the model's window and the history budget."""
+"""The model's window and the history budget (Python-owned; formerly src/utils/contextWindow.ts)."""
 import math
 import re
 from typing import Dict, Optional
@@ -13,7 +13,7 @@ MODEL_CONTEXT_TOKENS = [
     ("grok-4", 256_000), ("grok-3", 131_072), ("grok-", 131_072),
     ("kimi-k3", 1_048_576), ("kimi-", 262_144),
 ]
-PROVIDER_FALLBACK_TOKENS = {"openai": 128_000, "anthropic": 200_000, "gemini": 1_048_576, "grok": 131_072, "moonshot": 262_144, "ollama": 32_768}
+PROVIDER_FALLBACK_TOKENS = {"openai": 128_000, "anthropic": 200_000, "gemini": 1_048_576, "grok": 131_072, "moonshot": 262_144, "fireworks": 131_072, "ollama": 32_768}
 DEFAULT_CONTEXT_TOKENS = 32_768
 MIN_HISTORY_CHARS = 4_000
 _CJK_RE = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
@@ -46,9 +46,15 @@ def tokens_to_chars(tokens: int, cjk_ratio: float) -> int:
 
 
 def history_budget_chars(inp: Dict) -> int:
+    # Problem: configuring maxOutputTokens >= contextTokens (e.g. 32768 against the 32768 fallback)
+    #   drove `available <= 0` and collapsed history to MIN_HISTORY_CHARS (4,000), triggering a
+    #   conversation summary and full KV cache reset on every turn.
+    # Root Cause: maxOutputTokens was subtracted uncapped from contextTokens.
+    # Fix: cap the reserved output allowance at half of contextTokens.
     context_tokens = inp["contextTokens"]
     safety = math.ceil(context_tokens * 0.1)
-    available = context_tokens - inp["maxOutputTokens"] - inp["fixedTokens"] - safety
+    output_reserve = min(inp["maxOutputTokens"], context_tokens // 2)
+    available = context_tokens - output_reserve - inp["fixedTokens"] - safety
     if available <= 0:
         return MIN_HISTORY_CHARS
     return max(MIN_HISTORY_CHARS, tokens_to_chars(available, inp["cjkRatio"]))

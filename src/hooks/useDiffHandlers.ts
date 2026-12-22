@@ -1,7 +1,7 @@
 import { useCallback } from 'react'
 import { Editor } from '@tiptap/react'
 import type { CanvasDocument, DocumentWriteOptions } from '../store/useAppStore'
-import { collectDiffRanges, resolveDiffMarkupInHtml, type DiffAction } from '../utils/diffResolution'
+import { applyDiffRanges, collectDiffRanges, resolveDiffMarkupInHtml, type DiffAction } from '../utils/diffResolution'
 import { titleFollowingHeading } from '../utils/titleSync'
 
 export function useDiffHandlers(
@@ -20,13 +20,7 @@ export function useDiffHandlers(
         const { state, view } = activeEditor
         const tr = state.tr
         // Ranges come back last-position-first, so earlier ones stay valid.
-        collectDiffRanges(state.doc, action).forEach(range => {
-          if (range.op === 'delete') {
-            tr.delete(range.from, range.to)
-          } else {
-            tr.removeMark(range.from, range.to, state.schema.marks[range.mark])
-          }
-        })
+        applyDiffRanges(tr, state.schema, collectDiffRanges(state.doc, action))
         view.dispatch(tr)
         updateActiveDocument({ content: activeEditor.getHTML() }, userAction)
       } else {

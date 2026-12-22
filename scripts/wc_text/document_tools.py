@@ -1,4 +1,4 @@
-"""Port of src/utils/documentTools.ts — the three document tools and the provider adapters."""
+"""The three document tools and the provider adapters (Python-owned; formerly src/utils/documentTools.ts)."""
 from typing import Any, Dict, List, Optional
 
 CHAPTER_PARAM = {
@@ -9,7 +9,7 @@ CHAPTER_PARAM = {
 DOCUMENT_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "update_document",
-        "description": "Replace the entire text of a chapter (the active one unless `chapter` names another), or write a new chapter (`new_chapter`). Use for a brand-new chapter, a full rewrite, or restructuring where most of the text changes. For a small change to an existing chapter, prefer edit_document. To add to a chapter or bring it up to date (new entries, a timeline carried further), change only what changes with edit_paragraphs or edit_document: a rewrite that would drop much of the text is held back.",
+        "description": "Replace the entire text of a chapter (the active one unless `chapter` names another), or write a new chapter (`new_chapter`). Use for a brand-new chapter, a full rewrite, or restructuring where most of the text changes. For a small change to an existing chapter, prefer edit_document. To add to a chapter or bring it up to date (new entries, a timeline carried further), change only what changes with edit_paragraphs or edit_document: a rewrite that would drop much of the text is held once until confirmed (confirm: true with empty html applies the kept draft without re-sending).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -20,7 +20,11 @@ DOCUMENT_TOOLS: List[Dict[str, Any]] = [
                 },
                 "html": {
                     "type": "string",
-                    "description": 'The COMPLETE new document as an HTML fragment: <h1>, <p>, <blockquote>, <strong>, <em>, <ul>/<ol>/<li>. No <!DOCTYPE>, <html>, <head> or <body>. Never abbreviate with placeholders like "<!-- unchanged -->". Copy every {{IMAGE_PLACEHOLDER_n}} token exactly, in place.',
+                    "description": 'The COMPLETE new document as an HTML fragment: <h1>, <p>, <blockquote>, <strong>, <em>, <ul>/<ol>/<li>, <table>/<tr>/<th>/<td>. No <!DOCTYPE>, <html>, <head> or <body>. Never abbreviate with placeholders like "<!-- unchanged -->". Copy every {{IMAGE_PLACEHOLDER_n}} token exactly, in place. Pass "" when confirming a held rewrite with confirm: true.',
+                },
+                "confirm": {
+                    "type": "boolean",
+                    "description": "Optional. Set true with empty html to apply a shrinking rewrite that was held for confirmation, without sending the text again.",
                 },
             },
             "required": ["html"],
@@ -70,7 +74,7 @@ def to_anthropic_tools(tools: List[Dict]) -> List[Dict]:
 
 
 def _clean_gemini(schema: Dict) -> Dict:
-    """`toGeminiTools`' `clean`. Presence follows JavaScript truthiness: an empty
+    """to_gemini_tools' schema cleaning. Presence follows JavaScript truthiness: an empty
     `properties` object or `required` list IS carried (both are truthy in JS), an
     empty description is not."""
     out: Dict[str, Any] = {}

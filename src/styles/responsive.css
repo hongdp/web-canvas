@@ -1,32 +1,3 @@
-/* Mobile responsive elements */
-.mobile-tabs-bar {
-  display: flex;
-  background-color: var(--bg-secondary);
-  border-bottom: 1px solid var(--border-color);
-  height: 44px;
-  flex-shrink: 0;
-  width: 100%;
-}
-
-.mobile-tab-btn {
-  flex: 1;
-  background: transparent;
-  border: none;
-  font-family: var(--font-ui);
-  font-size: 0.9rem;
-  font-weight: 600;
-  color: var(--text-secondary);
-  cursor: pointer;
-  transition: all var(--transition-fast);
-  border-bottom: 2px solid transparent;
-}
-
-.mobile-tab-btn.active {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
-  background-color: var(--bg-tertiary);
-}
-
 /* Sidebar Backdrop Overlay styling for mobile dismissal */
 .sidebar-backdrop {
   position: absolute;
@@ -437,18 +408,64 @@ html.root-scroll .canvas-header {
   z-index: 15;
   background-color: var(--bg-secondary);
 }
-/* Diff review banner: accept/reject must stay reachable while reading the
-   diff. It used to sit OUTSIDE the scroll area (only the inner div scrolled),
-   so it never moved; under a page scroller it scrolls away like anything else
-   — the buttons vanished a screen into the review.
-   It pins directly under the two headers, and outranks the formatting toolbar
-   (z 14) so the toolbar tucks underneath rather than fighting for the same
-   slot: while a diff is pending, accept/reject is the job, not formatting. */
-html.root-scroll .diff-review-banner {
+/* The bars above the chapter (components/CanvasBanners: the sync notice and
+   the "Review Changes" bar): accept/reject must stay reachable while reading
+   the diff. They used to sit OUTSIDE the scroll area (only the inner div
+   scrolled), so they never moved; under a page scroller they scroll away like
+   anything else — the buttons vanished a screen into the review.
+   The bars pin as ONE block directly under the two headers (56 + 56), stacked
+   in their own flow, so two bars never overlap each other. */
+html.root-scroll .canvas-banners {
   position: sticky;
   top: 112px;
   z-index: 16;
+}
+html.root-scroll .diff-review-banner {
   background-color: var(--bg-secondary);
+  /* Compact: pinned chrome costs reading space on a phone. */
+  padding: 0.4rem 0.75rem;
+  gap: 0.5rem;
+}
+/* The review bar on ONE line: its label gives way (ellipsis) before the
+   buttons do. The sync notice keeps its wrapping text — it names the
+   chapter and is read once. */
+html.root-scroll .diff-review-banner:not(.sync-notice-banner) .diff-banner-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html.root-scroll .diff-banner-btn {
+  padding: 0.3rem 0.65rem;
+}
+/* Problem: the one-line rules reached the sync notice too: its buttons could
+     neither shrink nor wrap, so at an enlarged text size they ran past the
+     phone's right edge, and its text was squeezed into a narrow column beside
+     them — a notice taller than the review bar and toolbar together, pinned
+     over the chapter on a small phone.
+   Root Cause: the actions/button rules were not scoped to the review bar.
+   Fix: only the review bar keeps its buttons on one line. The sync notice
+     (pinned too, so a conflict that arrives mid-scroll is seen) puts its text
+     across the full width and its buttons on a row of their own, which may
+     wrap. */
+html.root-scroll .diff-review-banner:not(.sync-notice-banner) .diff-banner-actions {
+  flex-shrink: 0;
+}
+html.root-scroll .diff-review-banner:not(.sync-notice-banner) .diff-banner-btn {
+  white-space: nowrap;
+}
+html.root-scroll .sync-notice-banner {
+  flex-wrap: wrap;
+  row-gap: 0.4rem;
+}
+html.root-scroll .sync-notice-banner .diff-banner-text {
+  flex: 1 1 100%;
+}
+html.root-scroll .sync-notice-banner .diff-banner-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-left: auto;
+  min-width: 0;
 }
 
 html.root-scroll .editor-toolbar {
@@ -461,6 +478,20 @@ html.root-scroll .editor-toolbar {
   background-color: var(--bg-secondary) !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+}
+/* Problem: the review bar pinned in the toolbar's slot (both top: 112px, the
+     bar above it), so while changes were pending the formatting toolbar was
+     hidden under the bar and could not be used.
+   Root Cause: both rules pinned to the same offset under the headers, and
+     the bar's higher z-index painted it over the toolbar on purpose (while a
+     diff was pending, formatting was judged not to matter); both are needed.
+   Fix: while the bars show, the toolbar pins directly BELOW them. Their
+     height is measured (CanvasBanners publishes --canvas-banners-height on
+     the column; it depends on text, language and font size), and the rule
+     keys on the block's presence, so the toolbar is back in its own slot the
+     moment the last bar goes, whatever the variable still says. */
+html.root-scroll .canvas-column:has(> .canvas-banners) .editor-toolbar {
+  top: calc(112px + var(--canvas-banners-height, 0px)) !important;
 }
 /* Selection toolbar: docked, not floating.
    The OS draws its own copy/paste bar right at the selection, and a bubble
@@ -532,4 +563,24 @@ html.root-scroll .history-sidebar.collapsed {
   visibility: hidden;
   transition: transform var(--transition-md), opacity var(--transition-md),
               visibility 0s linear var(--transition-md);
+}
+
+/* Problem: Mobile browsers (especially iOS Safari) auto-zoom the viewport when
+     focusing an input, textarea, select, or contentEditable field (such as
+     .chat-textarea) whose computed font-size is smaller than 16px, even with
+     viewport maximum-scale=1.0.
+   Root Cause: Many form inputs, dropdowns, and the contentEditable chat box
+     use 0.78rem-0.95rem (12.5px-15.2px), some via inline styles.
+   Fix: On coarse-pointer (touch) devices, clamp text inputs, textareas,
+     selects, and .chat-textarea (plus its placeholder span) to 16px so
+     focusing them never triggers browser auto-zoom while leaving desktop
+     typography and .ProseMirror (1.05rem-1.15rem) unchanged. */
+@media (pointer: coarse) {
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='color']):not([type='file']),
+  textarea,
+  select,
+  .chat-textarea,
+  .chat-input-field > span {
+    font-size: 16px !important;
+  }
 }
